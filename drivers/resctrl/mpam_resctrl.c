@@ -3,6 +3,7 @@
 
 #define pr_fmt(fmt) "%s:%s: " fmt, KBUILD_MODNAME, __func__
 
+#include <kunit/static_stub.h>
 #include <linux/arm_mpam.h>
 #include <linux/cacheinfo.h>
 #include <linux/cpu.h>
@@ -1499,6 +1500,8 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct resctrl_ctrl *ctrl,
 	struct mpam_resctrl_res *res;
 	struct mpam_resctrl_ctrl_dom *dom;
 
+	KUNIT_STATIC_STUB_REDIRECT(resctrl_arch_update_one, r, ctrl, d, closid, t, cfg_val);
+
 	lockdep_assert_cpus_held();
 	lockdep_assert_irqs_enabled();
 
@@ -1606,6 +1609,8 @@ static int resctrl_arch_update_domains_id(struct rdt_resource *r, u32 id,
 {
 	struct resctrl_ctrl *ctrl;
 	int err;
+
+	KUNIT_STATIC_STUB_REDIRECT(resctrl_arch_update_domains_id, r, id, group_init);
 
 	if (!mpam_is_enabled())
 		return -EINVAL;
@@ -1729,6 +1734,8 @@ static int mpam_component_partid_op(struct mpam_component *comp, u32 logical_ctr
 	u16 root_partids[CDP_NUM_TYPES];
 	size_t i, nr_partids = 0;
 	int error = 0;
+
+	KUNIT_STATIC_STUB_REDIRECT(mpam_component_partid_op, comp, logical_ctrl_id, op);
 
 	if (!mpam_component_uses_partid_narrowing(comp))
 		return 0;
