@@ -1554,8 +1554,8 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct resctrl_ctrl *ctrl,
 	return mpam_apply_config(dom->ctrl_comp, partid, &cfg);
 }
 
-static int _resctrl_arch_update_domains(struct rdt_resource *r, struct resctrl_ctrl *ctrl,
-					u32 closid)
+static int _resctrl_arch_update_domains(struct rdt_resource *r,
+					struct resctrl_ctrl *ctrl, u32 closid)
 {
 	int err;
 	struct rdt_ctrl_domain *d;
@@ -1580,7 +1580,7 @@ static int _resctrl_arch_update_domains(struct rdt_resource *r, struct resctrl_c
 	return 0;
 }
 
-int resctrl_arch_update_domains(struct rdt_resource *r, u32 closid)
+static int resctrl_arch_update_domains_id(struct rdt_resource *r, u32 id)
 {
 	struct resctrl_ctrl *ctrl;
 	int err;
@@ -1595,12 +1595,27 @@ int resctrl_arch_update_domains(struct rdt_resource *r, u32 closid)
 	 * controls? How to communicate to user space?
 	 */
 	for_each_resource_ctrl(ctrl, r) {
-		err = _resctrl_arch_update_domains(r, ctrl, closid);
+		err = _resctrl_arch_update_domains(r, ctrl, id);
 		if (err)
 			return err;
 	}
 
 	return 0;
+}
+
+int resctrl_arch_init_ctrl_domains(struct rdt_resource *r, u32 logical_ctrl_id)
+{
+	return resctrl_arch_update_domains_id(r, logical_ctrl_id);
+}
+
+int resctrl_arch_update_domains(struct rdt_resource *r, u32 logical_ctrl_id)
+{
+	return resctrl_arch_update_domains_id(r, logical_ctrl_id);
+}
+
+int resctrl_arch_update_io_alloc(struct rdt_resource *r, u32 physical_ctrl_id)
+{
+	return resctrl_arch_update_domains_id(r, physical_ctrl_id);
 }
 
 void resctrl_arch_reset_all_ctrls(struct rdt_resource *r)
