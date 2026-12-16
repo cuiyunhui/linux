@@ -850,11 +850,12 @@ static int cbqri_bc_inactivate(struct cbqri_controller *ctrl, u32 rcid,
 		       CBQRI_BC_BW_ALLOC_MWEIGHT_SHIFT;
 	config_mask |= (u64)CBQRI_BC_BW_ALLOC_USESHARED_MASK <<
 		       CBQRI_BC_BW_ALLOC_USESHARED_SHIFT;
-	config_mask |= (u64)CBQRI_BC_BW_ALLOC_SHAREDAT_MASK <<
-		       CBQRI_BC_BW_ALLOC_SHAREDAT_SHIFT;
 
 	reg = cbqri_readq(ctrl, CBQRI_BC_BW_ALLOC_OFF);
 	reg &= ~config_mask;
+	/* sharedAT is ignored when useShared is zero; clear but do not verify it. */
+	reg &= ~((u64)CBQRI_BC_BW_ALLOC_SHAREDAT_MASK <<
+		 CBQRI_BC_BW_ALLOC_SHAREDAT_SHIFT);
 	cbqri_writeq(ctrl, CBQRI_BC_BW_ALLOC_OFF, reg);
 
 	err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_CONFIG_LIMIT,
