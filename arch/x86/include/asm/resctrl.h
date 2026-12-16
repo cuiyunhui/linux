@@ -161,6 +161,11 @@ static inline bool resctrl_arch_match_rmid(struct task_struct *tsk, u32 ignored,
 	return READ_ONCE(tsk->rmid) == rmid;
 }
 
+static inline int resctrl_arch_prepare_ctrls(void)
+{
+	return 0;
+}
+
 static inline int resctrl_arch_release_ctrl(u32 closid)
 {
 	return 0;

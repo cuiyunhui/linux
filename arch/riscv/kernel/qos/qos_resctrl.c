@@ -877,7 +877,8 @@ static int cbqri_bc_inactivate(struct cbqri_controller *ctrl, u32 rcid,
 	return 0;
 }
 
-static void cbqri_reset_cached_bw_config(u32 closid)
+static void cbqri_set_cached_bw_config(struct cbqri_controller *ctrl,
+				       u32 closid, u64 value)
 {
 	static const enum resctrl_res_level rids[] = {
 		RDT_RESOURCE_MBA,
@@ -897,21 +898,41 @@ static void cbqri_reset_cached_bw_config(u32 closid)
 				    hdr.list) {
 			hw_dom = container_of(domain, struct cbqri_resctrl_dom,
 					      resctrl_ctrl_dom);
-			hw_dom->ctrl_val[closid] = 0;
+			if (hw_dom->hw_ctrl == ctrl)
+				hw_dom->ctrl_val[closid] = value;
 		}
 	}
+}
+
+static int cbqri_bc_release_ctrl(struct cbqri_controller *ctrl, u32 closid)
+{
+	int at, err;
+
+	/* A failed operation may have changed hardware: force the next update. */
+	cbqri_set_cached_bw_config(ctrl, closid, U64_MAX);
+	for (at = CBQRI_CONTROL_REGISTERS_AT_DATA;
+	     at <= CBQRI_CONTROL_REGISTERS_AT_CODE; at++) {
+		if (at == CBQRI_CONTROL_REGISTERS_AT_DATA &&
+		    !ctrl->bc.supports_alloc_at_data)
+			continue;
+		if (at == CBQRI_CONTROL_REGISTERS_AT_CODE &&
+		    !ctrl->bc.supports_alloc_at_code)
+			continue;
+		err = cbqri_bc_inactivate(ctrl, closid, at);
+		if (err)
+			return err;
+	}
+
+	cbqri_set_cached_bw_config(ctrl, closid, 0);
+	return 0;
 }
 
 int resctrl_arch_release_ctrl(u32 closid)
 {
 	struct cbqri_controller *ctrl;
-	int at, err, i;
+	int err, i;
 
-	/*
-	 * Inactive entries are exposed only when every allocation-capable
-	 * bandwidth controller supports them. Otherwise retain CBQRI 1.0
-	 * lifecycle behavior.
-	 */
+	/* Retain CBQRI 1.0 lifecycle behavior on mixed or legacy systems. */
 	if (!cbqri_all_bw_controllers_support_inactive())
 		return 0;
 
@@ -921,21 +942,39 @@ int resctrl_arch_release_ctrl(u32 closid)
 		    !ctrl->alloc_capable)
 			continue;
 
-		for (at = CBQRI_CONTROL_REGISTERS_AT_DATA;
-		     at <= CBQRI_CONTROL_REGISTERS_AT_CODE; at++) {
-			if (at == CBQRI_CONTROL_REGISTERS_AT_DATA &&
-			    !ctrl->bc.supports_alloc_at_data)
-				continue;
-			if (at == CBQRI_CONTROL_REGISTERS_AT_CODE &&
-			    !ctrl->bc.supports_alloc_at_code)
-				continue;
-			err = cbqri_bc_inactivate(ctrl, closid, at);
-			if (err)
+		err = cbqri_bc_release_ctrl(ctrl, closid);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+int resctrl_arch_prepare_ctrls(void)
+{
+	struct cbqri_controller *ctrl;
+	u32 closid;
+	int err, i;
+
+	if (!cbqri_all_bw_controllers_support_inactive())
+		return 0;
+
+	/* Check every entry before a new mount can allocate any control ID. */
+	for (i = 0; i < num_controllers; i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+
+		for (closid = 1; closid < ctrl->ctrl_info->rcid_count; closid++) {
+			err = cbqri_bc_release_ctrl(ctrl, closid);
+			if (err) {
+				pr_err("failed to prepare RCID %u: %d\n", closid, err);
 				return err;
+			}
 		}
 	}
 
-	cbqri_reset_cached_bw_config(closid);
 	return 0;
 }
 

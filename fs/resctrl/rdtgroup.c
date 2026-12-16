@@ -2831,6 +2831,11 @@ static int rdt_get_tree(struct fs_context *fc)
 		goto out;
 	}
 
+	/* Clear allocation state left behind by a failed teardown. */
+	ret = resctrl_arch_prepare_ctrls();
+	if (ret)
+		goto out;
+
 	ret = setup_rmid_lru_list();
 	if (ret)
 		goto out;
