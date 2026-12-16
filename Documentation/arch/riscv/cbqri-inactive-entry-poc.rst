@@ -4,73 +4,53 @@
 CBQRI bandwidth inactive-entry PoC report
 =========================================
 
-Purpose
--------
+Purpose and scope
+-----------------
 
-This document records a functional proof of concept for the proposed CBQRI
-bandwidth inactive-entry extension.  The extension defines the following
-unique allocation as inactive::
+This proof of concept validates the proposed CBQRI bandwidth inactive-entry
+control plane and the Linux resource-group lifecycle. A unique entry is
+inactive when::
 
   useShared = 0
   Rbwb      = 0
   Mweight   = 0
 
-The ``sharedAT`` field has no effect when ``useShared`` is zero.  An
-inactive entry is therefore fully determined by the three fields above.
-The Linux PoC also clears ``sharedAT`` when it retires an entry so that
-the stored register reads back as zero, but no hardware behavior depends
-on that value.
+``sharedAT`` is ignored with ``useShared=0``. Linux clears it for tidy stored
+state, but does not require a particular WARL readback of that ignored field.
+An active entry with ``Rbwb=0, Mweight>0`` reserves no bandwidth and competes
+for non-reserved or unused bandwidth without a guaranteed minimum.
 
-A unique entry with ``Rbwb=0`` and ``Mweight>0`` remains active.  It reserves
-no bandwidth and competes only for non-reserved or unused bandwidth according
-to ``Mweight``; no minimum bandwidth is guaranteed.
-
-The PoC validates the controller and operating-system control plane.  It does
-not validate bandwidth performance and does not define an arbitration
-algorithm.  The discovery value ``bc_capabilities.VER=0x11`` is provisional
-and remains subject to ARC confirmation.
+The PoC checks reset, sharing state, budget accounting, cleanup, error
+recovery and RCID reuse. It does not model bandwidth arbitration or measure
+performance. ``bc_capabilities.VER=0x11`` remains a provisional discovery
+value, subject to ARC confirmation.
 
 Source revisions
 ----------------
 
-The recorded validation used these immutable revisions:
+The 2026-12-16 validation used these immutable revisions:
 
-* Linux implementation:
-  ``04134b28c53ad684e11be1777dcd1bfb6fb120bd``
-  (``e1475c3393857fb8b14be827bacad2ba64deb2bf`` plus the ``sharedAT``
-  cleanup)
-* QEMU implementation and tests:
-  ``861175df9d404fe434a8bf3275eb5c6104517236``
-  (reset, shared-allocation diagnostics, and fault injection on top of
-  ``37a1e8d97d31433cf4a454f4756d256f3b1755e1``)
-* QEMU upstream base:
-  ``1df256f5968e9f7c3c4533a1383b071c044a36d6``
-* Proposal:
-  ``9f518cd1b63c850678c4f4e3ea9425db4ccb5fca``
+* Linux implementation and integration test:
+  ``131fd6b648ebea842e79164529b03df2900fa27c``.
+  The recovery implementation is in ``f32384f2d3675aea18ef5e07be5d3795033bc381``;
+  the integration script is in ``223fabc3725eead15e25c4c8d05603eb6bf38680``.
+* QEMU implementation and qtest:
+  ``084af6bdbb994eace8498383674ff8ef56223acc``.
+* Proposal clarification:
+  ``65d332bf5c60283788319c2a4b90f0319b9e5c86``.
 
-The QEMU branch replays the latest clean CBQRI and RQSC controller work from
-Drew Fustini's public development branch on the upstream base above.  It does
-not include monitoring simulation, Device Tree experiments, local scripts, or
-WIP/NFU commits.  This test instantiates only a bandwidth controller, so the
-experimental capacity-controller PPTT topology patches are not required.
+Public branches:
 
-The source branches are:
-
-* https://github.com/cuiyunhui/qemu/tree/cbqri-inactive-entry-poc
 * https://github.com/cuiyunhui/linux/tree/cbqri-inactive-entry-poc
+* https://github.com/cuiyunhui/qemu/tree/cbqri-inactive-entry-poc
+* https://github.com/cuiyunhui/riscv-cbqri/tree/proposal/bw-inactive-entry-extension
 
 Test environment
 ----------------
 
-The test was run on an AArch64 host with:
-
-* QEMU system emulation for ``riscv64-softmmu``;
-* OpenSBI 1.8.1 from the QEMU source tree;
-* EDK2 firmware;
-* a RISC-V initramfs containing ``mount`` and ``devmem``; and
-* GCC 15.2.1 and binutils 2.46 for the Linux build.
-
-The Linux configuration enabled at least::
+The test ran on an AArch64 host using QEMU riscv64 system emulation, GCC
+15.2.1, binutils 2.46, OpenSBI 1.7, EDK2 and an initramfs with a root shell,
+``mount``, ``umount``, ``grep`` and ``devmem``. Linux enabled::
 
   CONFIG_RISCV_ISA_SSQOSID=y
   CONFIG_ACPI=y
@@ -81,218 +61,120 @@ The Linux configuration enabled at least::
   CONFIG_STRICT_DEVMEM=y
   CONFIG_IO_STRICT_DEVMEM=y
 
+The guest uses ``-cpu max,ssqosid=on,smstateen=off``. Ssqosid is explicitly
+enabled for task scheduling to access ``srmcfg``. Smstateen is disabled so
+the supplied firmware need not delegate the SRMCFG state-enable bit. This
+run does not validate firmware state-enable delegation.
+
 QEMU register-level validation
-------------------------------
+-----------------------------
 
-Build QEMU and the CBQRI qtest::
+Build with Python 3.12 or newer::
 
-  ./configure \
-    --python=/path/to/python3.12 \
-    --target-list=riscv64-softmmu \
-    --disable-docs \
-    --disable-werror
+  ./configure --python=/path/to/python3.12 \
+      --target-list=riscv64-softmmu --disable-docs --disable-werror
   ninja -C build qemu-system-riscv64 tests/qtest/riscv-cbqri-test
-
-Run the test::
-
   cd build
-  QTEST_QEMU_BINARY=./qemu-system-riscv64 \
-    tests/qtest/riscv-cbqri-test --tap -k
+  QTEST_QEMU_BINARY=./qemu-system-riscv64 tests/qtest/riscv-cbqri-test
 
-Expected result::
+All 12 tests passed. Coverage includes:
 
-  1..11
-  ok 1 /riscv64/riscv/cbqri/inactive-failure
-  ok 2 /riscv64/riscv/cbqri/code-shares-data
-  ok 3 /riscv64/riscv/cbqri/data-shares-code
-  ok 4 /riscv64/riscv/cbqri/undefined-sharing
-  ok 5 /riscv64/riscv/cbqri/reset
-  ok 6 /riscv64/riscv/cbqri/legacy-reset
-  ok 7 /riscv64/riscv/cbqri/reset-without-at
-  ok 8 /riscv64/riscv/cbqri/legacy-rejects-zero-rbwb
-  ok 9 /riscv64/riscv/cbqri/inactive-entry
-  ok 10 /riscv64/riscv/cbqri/access-types
-  ok 11 /riscv64/riscv/cbqri/code-only-access-type
+* legacy rejection of zero-reserved unique entries;
+* all four unique allocation states and reserved-budget release;
+* independent DATA and CODE entries, including CODE-only controllers;
+* reset of every nonzero RCID to independent inactive entries;
+* CODE sharing DATA and DATA sharing CODE, target inactivation and
+  reactivation, preservation of stored sharing fields, and budget accounting;
+* undefined self-sharing, unsupported targets and shared targets; and
+* one-shot and repeated cleanup failure injection.
 
-The tests cover:
+Read-only QOM properties report ``effective-allocation[rcid][at]``. They
+resolve an alias to its target for these tests. ``READ_LIMIT`` still returns
+the stored entry, including its ``useShared`` and ``sharedAT`` fields.
+These diagnostics do not arbitrate request streams.
 
-* CBQRI 1.0 rejection of a zero-``Rbwb`` unique allocation;
-* discovery of the provisional inactive-entry version;
-* active-to-inactive and inactive-to-active transitions;
-* release and reallocation of the controller-wide reserved budget;
-* acceptance and readback of an active ``Rbwb=0, Mweight>0`` entry;
-* an inactive entry with a non-zero ignored ``sharedAT`` field;
-* independent DATA and CODE entries;
-* a controller supporting CODE but not DATA;
-* reset of non-zero RCIDs to independent inactive entries, including the
-  legacy and no-AT configurations;
-* effective-allocation diagnostics for CODE->DATA and DATA->CODE sharing,
-  including inactive targets, reactivation, and undefined aliases; and
-* a one-shot injected CONFIG_LIMIT failure used by the Linux retry test.
+Linux integration validation
+----------------------------
 
-Linux end-to-end validation
----------------------------
+The public script is::
 
-QEMU configuration
-------------------
+  tools/testing/selftests/resctrl/cbqri-inactive-entry.py
 
-The bandwidth controller was instantiated with::
+It is an optional host test, installed as a selftest auxiliary file. It
+requires explicit paths and is not part of the default guest selftest run.
+After building the kernel and QEMU, run::
 
-  -device riscv.cbqri.bandwidth,\
-  max_mcids=256,max_rcids=8,nbwblks=1024,mrbwb=819,\
-  inactive-entry=on,\
-  mon_op_config_event=off,mon_op_read_counter=off,\
-  mon_evt_id_none=off,mon_evt_id_rdwr_count=off,\
-  mon_evt_id_rdonly_count=off,mon_evt_id_wronly_count=off,\
-  mmio_base=0x04828000
+  python3 tools/testing/selftests/resctrl/cbqri-inactive-entry.py \
+      --qemu /path/to/qemu-system-riscv64 \
+      --kernel /path/to/Image \
+      --initrd /path/to/rootfs.cpio \
+      --opensbi /path/to/fw_dynamic.bin \
+      --firmware /path/to/edk2-riscv-code.fd \
+      --output /path/to/results
 
-The kernel command line included ``iomem=relaxed`` so that ``devmem`` could be
-used to inspect the emulated controller during validation.
+The script boots four disposable guests. The controller exposes eight
+RCIDs, ``NBWBLKS=1024``, ``MRBWB=819`` and capability value
+``0x0000033300040011`` at ``0x04828000``. The kernel command line includes
+``iomem=relaxed`` for register inspection.
 
-Discovery
-~~~~~~~~~
+The current resctrl ABI does not express AT sharing. The test establishes
+the relation through ``devmem``, then uses resctrl for configuration and
+group removal. This does not add a userspace sharing interface.
 
-The guest reported::
+The four scenarios passed:
 
-  RQSC controllers: total=1 cache=0 bw=1
-  CBQRI controllers: total=1 cache=0 bw=1
-  exposed: alloc=1 mon=0 cdp_l2=0 cdp_l3=0
+* ``lifecycle``: a running task and CPU 0 are assigned to a group. A CODE
+  cleanup failure occurs after DATA has become inactive. The group and
+  RCID remain allocated; the task stays alive and moves to the default
+  group, and CPU 0 returns to the default CPU mask. Without first reading
+  schemata, writing the old ``MB=20, MWEIGHT=7`` restores DATA to
+  ``0x007000CC``. A second group receives RCID 2, and retrying removal
+  succeeds. The same guest checks clean same-value reuse, both sharing
+  directions and 20 create/configure/remove cycles.
+* ``unmount``: teardown fails to clear CODE. The next mount clears the
+  remaining alias before enabling the ID pool. A new group uses RCID 1
+  with both AT entries zero; reactivation leaves CODE independent.
+* ``repeated``: one teardown failure is followed by two unsuccessful
+  remounts. Each mount remains unavailable while cleanup fails. The next
+  mount succeeds and permits clean RCID reuse.
+* ``data_failure``: cleanup fails on the first AT. The group and RCID
+  remain allocated, the old values can be reprogrammed, and retry succeeds.
 
-The capability register at ``0x04828000`` returned::
+Each result log contains ``E2E_PASS:<scenario>``. The runner also requires
+the expected number of injected errors and rejects kernel panics, oopses,
+warnings and unexpected update or readback failures.
 
-  0x0000033300040011
+Recovery implementation
+-----------------------
 
-The low byte is the provisional version ``0x11``.  ``NBWBLKS`` is 1024 and
-``MRBWB`` is 819.
+``cbqri_bc_release_ctrl()`` invalidates the affected controller's cached
+bandwidth configuration before issuing cleanup operations. Successful
+cleanup resets its caches to zero. If an operation fails after hardware has
+changed, the next configuration write reaches hardware instead of being
+skipped as an unchanged value.
 
-Initial inactive state
-~~~~~~~~~~~~~~~~~~~~~~
+``rdtgroup_rmdir_ctrl()`` moves tasks and CPU defaults back to the default
+group before calling ``resctrl_arch_release_ctrl()``. An error preserves
+the group and its RCID for retry. All supported AT entries are made unique
+inactive entries before successful removal frees that identifier.
 
-The resctrl filesystem was mounted and reported eight control IDs::
+``resctrl_arch_prepare_ctrls()`` checks every nonzero bandwidth entry before
+each resctrl mount initializes the ID pool. This recovers state left by a
+failed teardown. If cleanup still fails, the mount returns an error and
+cannot allocate IDs. RCID 0 is left active. The new hook is a no-op on x86
+and arm64; their existing allocation lifecycle is unchanged.
 
-  mkdir -p /sys/fs/resctrl
-  mount -t resctrl none /sys/fs/resctrl
-  cat /sys/fs/resctrl/info/MB/num_closids
+The final Linux Image and QEMU built successfully. The common resctrl
+directory also compiled for ARM64 with MPAM enabled and x86 with CPU resctrl
+enabled.
 
-The root group started active::
+Recorded artifact hashes
+------------------------
 
-  MWEIGHT:0=255
-       MB:0=80
+The final run recorded::
 
-After reducing the root reservation and creating a child group::
-
-  echo 'MB:0=40' > /sys/fs/resctrl/schemata
-  mkdir /sys/fs/resctrl/group_a
-  cat /sys/fs/resctrl/group_a/schemata
-
-the new group started inactive::
-
-  MWEIGHT:0=0
-       MB:0=0
-
-Activation and readback
-~~~~~~~~~~~~~~~~~~~~~~~
-
-The group was activated with::
-
-  echo 'MB:0=20' > /sys/fs/resctrl/group_a/schemata
-  echo 'MWEIGHT:0=7' > /sys/fs/resctrl/group_a/schemata
-
-``READ_LIMIT`` for RCID 1 and DATA returned::
-
-  0x00000000007000CC
-
-This corresponds to ``Mweight=7`` and ``Rbwb=204``.  A separate CODE entry was
-configured as ``Mweight=3, Rbwb=50`` and read back as::
-
-  0x0000000000300032
-
-Retirement and reuse
-~~~~~~~~~~~~~~~~~~~~
-
-After removing the group::
-
-  rmdir /sys/fs/resctrl/group_a
-
-``READ_LIMIT`` returned zero for both RCID 1 entries::
-
-  DATA: 0x0000000000000000
-  CODE: 0x0000000000000000
-
-A new group reused RCID 1.  Writing the same ``MB=20`` value used by the old
-group produced ``Rbwb=0xCC`` again.  This verifies that hardware state and the
-Linux control-value cache were both updated during retirement.
-
-Sharing lifecycle validation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Because the current resctrl ABI has no interface to create an AT-to-AT
-sharing relation, the guest test writes ``BC_BW_ALLOC`` and
-``BC_ALLOC_CTL`` through ``devmem`` to establish the relation, then drives
-group creation and removal through resctrl.
-
-Four scenarios ran in one guest boot:
-
-* CODE->DATA sharing followed by group removal.  The driver retired DATA
-  first and CODE second; both ``READ_LIMIT`` values returned zero, so the
-  alias was released.
-* An injected one-shot CONFIG_LIMIT failure on the CODE retirement.  The
-  ``rmdir`` failed, the group remained present, DATA was already inactive,
-  and CODE still held ``useShared=1``.  A second group was created and
-  received RCID 2, proving that RCID 1 had not been freed.  Removing the
-  second group and retrying the first ``rmdir`` succeeded.
-* Reuse of RCID 1 after a successful release.  The new group reported
-  ``MB:0=0`` and ``MWEIGHT:0=0``, both AT entries read zero, and activating
-  it wrote the expected ``Rbwb`` value.
-* DATA->CODE sharing followed by group removal.  DATA was retired first;
-  clearing ``useShared`` and ``sharedAT`` made the final readback zero.
-
-The guest printed ``E2E_PASS:inactive_sharing_lifecycle``.
-
-Repeated lifecycle test
-~~~~~~~~~~~~~~~~~~~~~~~
-
-The following sequence completed 20 times::
-
-  i=1
-  while [ $i -le 20 ]; do
-      mkdir /sys/fs/resctrl/cycle || break
-      echo 'MB:0=20' > /sys/fs/resctrl/cycle/schemata || break
-      rmdir /sys/fs/resctrl/cycle || break
-      i=$((i + 1))
-  done
-  echo CYCLES_COMPLETED=$((i - 1))
-
-The result was::
-
-  CYCLES_COMPLETED=20
-
-The final DATA and CODE entries were both zero.  Apart from the intentionally
-injected one-shot failure, the kernel log contained no ``failed with status``,
-``update failed``, or ``inactive readback failed`` messages.
-
-Recorded result
----------------
-
-The following checks passed:
-
-* QEMU build on the recorded upstream base;
-* QEMU register-level tests: 11/11;
-* Linux RISC-V Image build with GCC 15.2.1;
-* ARM64 MPAM/resctrl build of the common release hook;
-* RQSC and CBQRI discovery;
-* inactive group creation;
-* DATA and CODE cleanup;
-* same-value RCID reuse;
-* 20 repeated create/configure/remove/reuse cycles;
-* bidirectional sharing release on group removal;
-* RCID retention and retry after an injected cleanup failure; and
-* clean RCID reuse after release.
-
-Artifact hashes from the recorded run::
-
-  99f1dbc0d041a7d58d834cba24397bec5fcb0b91b4e72716c997557d0a48328a  qemu-system-riscv64
-  d9deadb40b857244803a8d093afbf5fb55588c780373d14ed3b09351215a1d39  Linux Image
+  6693ed9010b8c65fff0fc120a9979050d3af9af1f5f15b6b154b1b2942f940ac  qemu-system-riscv64
+  517a523c69d037e06ab4ea56567cd7abb615085e1fe5794f3b355050db6185df  Linux Image
   49bdf7b939bda11321132d1042bf99d7324fb190f1feef423171fed3573f8705  OpenSBI firmware
   ba4f670d3fb251a247b664199ebf35ae55c1e80de7f2e3db15a44a93a5c221fa  initramfs
   c3b779f86671c0cadf9cbdb274917a20210aeceb6f58b42d68406cdddfa48869  EDK2 firmware
@@ -300,7 +182,8 @@ Artifact hashes from the recorded run::
 Limitations
 -----------
 
-The PoC does not implement or validate a cycle-accurate bandwidth arbiter and
-makes no performance claim.  The QEMU sharing model exposes effective
-allocations only through a read-only QOM diagnostic; it does not arbitrate
-between competing request streams.
+This validates allocation control and Linux lifecycle on an emulated
+bandwidth controller. It does not validate a physical bandwidth arbiter,
+request throughput, firmware state-enable delegation or a new resctrl
+sharing ABI. The inactive forward-progress rule remains a specification
+requirement, not a measured bandwidth guarantee.
