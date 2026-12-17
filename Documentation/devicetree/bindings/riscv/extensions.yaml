@@ -232,6 +232,12 @@ properties:
             ratified at commit d70011dde6c2 ("Update to ratified state")
             of riscv-j-extension.
 
+        - const: ssqosassoc
+          description: |
+            Experimental supervisor-mode QoS association PoC. This depends
+            on Ssqosid and selects an independent RCID and/or MCID during
+            host S-mode execution. The CSR encoding is provisional.
+
         - const: ssqosid
           description: |
             The Ssqosid extension for Quality of Service ID is ratified
