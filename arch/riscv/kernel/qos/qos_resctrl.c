@@ -19,6 +19,7 @@
 extern int max_name_width;
 
 static struct cbqri_controller *controllers;
+static int num_controllers;
 static struct cbqri_resctrl_res cbqri_resctrl_resources[RDT_NUM_RESOURCES];
 
 static bool exposed_alloc_capable;
@@ -26,6 +27,27 @@ static bool exposed_mon_capable;
 /* CDP (code data prioritization) on x86 is AT (access type) on RISC-V */
 static bool exposed_cdp_l2_capable;
 static bool exposed_cdp_l3_capable;
+
+static bool cbqri_all_bw_controllers_support_inactive(void)
+{
+	struct cbqri_controller *ctrl;
+	bool found = false;
+	int i;
+
+	for (i = 0; i < num_controllers; i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+
+		found = true;
+		if (!ctrl->bc.supports_inactive_entry)
+			return false;
+	}
+
+	return found;
+}
+
 static bool is_cdp_l2_enabled;
 static bool is_cdp_l3_enabled;
 
@@ -425,9 +447,23 @@ void resctrl_arch_reset_rmid_all(struct rdt_resource *r,
 	/* not implemented for the RISC-V resctrl implementation */
 }
 
+/*
+ * The default RCID remains active. All other RCIDs are made inactive before
+ * resctrl discards its allocation state.
+ */
 void resctrl_arch_reset_all_ctrls(struct rdt_resource *r)
 {
-	/* not implemented for the RISC-V resctrl implementation */
+	u32 closid;
+	int err;
+
+	if (r->rid != RDT_RESOURCE_MBA)
+		return;
+
+	for (closid = 1; closid < resctrl_arch_get_num_closid(r); closid++) {
+		err = resctrl_arch_release_ctrl(closid);
+		if (err)
+			pr_err("failed to release RCID %u: %d\n", closid, err);
+	}
 }
 
 /* Set capacity block mask (cc_block_mask) */
@@ -768,6 +804,189 @@ static int cbqri_bc_alloc_op(struct cbqri_controller *ctrl, int operation,
 	return 0;
 }
 
+static int cbqri_bc_inactivate(struct cbqri_controller *ctrl, u32 rcid,
+			       int at)
+{
+	u64 config_mask, reg;
+	int err;
+
+	config_mask = (u64)CBQRI_CONTROL_REGISTERS_RBWB_MASK <<
+		      CBQRI_CONTROL_REGISTERS_RBWB_SHIFT;
+	config_mask |= (u64)CBQRI_BC_BW_ALLOC_MWEIGHT_MASK <<
+		       CBQRI_BC_BW_ALLOC_MWEIGHT_SHIFT;
+	config_mask |= (u64)CBQRI_BC_BW_ALLOC_USESHARED_MASK <<
+		       CBQRI_BC_BW_ALLOC_USESHARED_SHIFT;
+
+	reg = cbqri_readq(ctrl, CBQRI_BC_BW_ALLOC_OFF);
+	reg &= ~config_mask;
+	/* sharedAT is ignored when useShared is zero; clear but do not verify it. */
+	reg &= ~((u64)CBQRI_BC_BW_ALLOC_SHAREDAT_MASK <<
+		 CBQRI_BC_BW_ALLOC_SHAREDAT_SHIFT);
+	cbqri_writeq(ctrl, CBQRI_BC_BW_ALLOC_OFF, reg);
+
+	err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_CONFIG_LIMIT,
+				rcid, at);
+	if (err)
+		return err;
+
+	err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
+				rcid, at);
+	if (err)
+		return err;
+
+	reg = cbqri_readq(ctrl, CBQRI_BC_BW_ALLOC_OFF);
+	if (reg & config_mask) {
+		pr_err("RCID %u AT %d inactive readback failed: 0x%llx\n",
+		       rcid, at, (unsigned long long)(reg & config_mask));
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static void cbqri_set_cached_bw_config(struct cbqri_controller *ctrl,
+				       u32 closid, u64 value)
+{
+	static const enum resctrl_res_level rids[] = {
+		RDT_RESOURCE_MBA,
+		RDT_RESOURCE_MB_WEIGHT,
+	};
+	struct cbqri_resctrl_dom *hw_dom;
+	struct rdt_ctrl_domain *domain;
+	struct cbqri_resctrl_res *hw_res;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(rids); i++) {
+		hw_res = &cbqri_resctrl_resources[rids[i]];
+		if (closid >= hw_res->max_rcid)
+			continue;
+
+		list_for_each_entry(domain, &hw_res->resctrl_res.ctrl_domains,
+				    hdr.list) {
+			hw_dom = container_of(domain, struct cbqri_resctrl_dom,
+					      resctrl_ctrl_dom);
+			if (hw_dom->hw_ctrl == ctrl)
+				hw_dom->ctrl_val[closid] = value;
+		}
+	}
+}
+
+static int cbqri_bc_release_ctrl(struct cbqri_controller *ctrl, u32 closid)
+{
+	int at, err;
+
+	/* A failed operation may have changed hardware: force the next update. */
+	cbqri_set_cached_bw_config(ctrl, closid, U64_MAX);
+	for (at = 0; at <= CBQRI_CONTROL_REGISTERS_AT_MASK; at++) {
+		if (!(ctrl->bc.alloc_at_mask & BIT(at)))
+			continue;
+		err = cbqri_bc_inactivate(ctrl, closid, at);
+		if (err)
+			return err;
+	}
+
+	cbqri_set_cached_bw_config(ctrl, closid, 0);
+	return 0;
+}
+
+int resctrl_arch_release_ctrl(u32 closid)
+{
+	struct cbqri_controller *ctrl;
+	int err, i;
+
+	/* Retain CBQRI 1.0 lifecycle behavior on mixed or legacy systems. */
+	if (!cbqri_all_bw_controllers_support_inactive())
+		return 0;
+
+	for (i = 0; i < num_controllers; i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+
+		err = cbqri_bc_release_ctrl(ctrl, closid);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+int resctrl_arch_init_ctrl(u32 closid)
+{
+	struct cbqri_controller *ctrl;
+	struct rdt_resource *r;
+	u64 rbwb, reg, mask, value;
+	int at, err, i;
+
+	r = &cbqri_resctrl_resources[RDT_RESOURCE_MBA].resctrl_res;
+	mask = CBQRI_CONTROL_REGISTERS_RBWB_MASK;
+	mask |= (u64)CBQRI_BC_BW_ALLOC_MWEIGHT_MASK <<
+		CBQRI_BC_BW_ALLOC_MWEIGHT_SHIFT;
+	mask |= (u64)CBQRI_BC_BW_ALLOC_USESHARED_MASK <<
+		CBQRI_BC_BW_ALLOC_USESHARED_SHIFT;
+	for (i = 0; i < num_controllers; i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+		rbwb = resctrl_get_default_ctrl(r);
+		rbwb = rbwb * ctrl->bc.nbwblks / 100;
+		if (!ctrl->bc.supports_inactive_entry)
+			rbwb = max_t(u64, rbwb, 1);
+		value = rbwb | (1ULL << CBQRI_BC_BW_ALLOC_MWEIGHT_SHIFT);
+		cbqri_set_cached_bw_config(ctrl, closid, U64_MAX);
+		for (at = 0; at <= CBQRI_CONTROL_REGISTERS_AT_MASK; at++) {
+			if (!(ctrl->bc.alloc_at_mask & BIT(at)))
+				continue;
+			reg = cbqri_readq(ctrl, CBQRI_BC_BW_ALLOC_OFF) & ~mask;
+			reg &= ~((u64)CBQRI_BC_BW_ALLOC_SHAREDAT_MASK <<
+				 CBQRI_BC_BW_ALLOC_SHAREDAT_SHIFT);
+			cbqri_writeq(ctrl, CBQRI_BC_BW_ALLOC_OFF, reg | value);
+			err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_CONFIG_LIMIT,
+						closid, at);
+			if (err)
+				return err;
+			err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
+						closid, at);
+			if (err)
+				return err;
+			reg = cbqri_readq(ctrl, CBQRI_BC_BW_ALLOC_OFF);
+			if ((reg & mask) != value)
+				return -EIO;
+		}
+	}
+	return 0;
+}
+
+int resctrl_arch_prepare_ctrls(void)
+{
+	struct cbqri_controller *ctrl;
+	u32 closid;
+	int err, i;
+
+	if (!cbqri_all_bw_controllers_support_inactive())
+		return 0;
+
+	/* Check every entry before a new mount can allocate any control ID. */
+	for (i = 0; i < num_controllers; i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+
+		for (closid = 1; closid < ctrl->ctrl_info->rcid_count; closid++) {
+			err = cbqri_bc_release_ctrl(ctrl, closid);
+			if (err) {
+				pr_err("failed to prepare RCID %u: %d\n", closid, err);
+				return err;
+			}
+		}
+	}
+
+	return 0;
+}
+
 static int cbqri_apply_bw_config(struct cbqri_resctrl_dom *hw_dom, u32 closid,
 				 enum resctrl_conf_type type, struct cbqri_config *cfg)
 {
@@ -786,7 +1005,10 @@ static int cbqri_apply_bw_config(struct cbqri_resctrl_dom *hw_dom, u32 closid,
 	if (ret < 0)
 		return ret;
 
+	/* Set reserved bandwidth blocks */
 	cbqri_set_rbwb(ctrl, cfg->rbwb);
+
+	/* Bandwidth config limit operation */
 	ret = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_CONFIG_LIMIT,
 				closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
 	if (ret < 0) {
@@ -794,7 +1016,10 @@ static int cbqri_apply_bw_config(struct cbqri_resctrl_dom *hw_dom, u32 closid,
 		return ret;
 	}
 
+	/* Clear rbwb before read limit to verify op works*/
 	cbqri_set_rbwb(ctrl, 0);
+
+	/* Bandwidth allocation read limit operation to verify */
 	ret = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
 				closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
 	if (ret < 0) {
@@ -802,6 +1027,7 @@ static int cbqri_apply_bw_config(struct cbqri_resctrl_dom *hw_dom, u32 closid,
 		return ret;
 	}
 
+	/* Read bandwidth allocation to verify it matches the requested config */
 	reg = cbqri_get_rbwb(ctrl);
 	if (reg != cfg->rbwb) {
 		pr_warn("%s(): failed to verify allocation (reg=0x%llx rbwb=%llu)\n",
@@ -826,13 +1052,8 @@ static int cbqri_apply_mweight_config(struct cbqri_resctrl_dom *hw_dom,
 
 	/* Weight is per RCID; update every unique access-type allocation. */
 	hw_dom->ctrl_val[closid] = U64_MAX;
-	for (at = CBQRI_CONTROL_REGISTERS_AT_DATA;
-	     at <= CBQRI_CONTROL_REGISTERS_AT_CODE; at++) {
-		if (at == CBQRI_CONTROL_REGISTERS_AT_DATA &&
-		    !ctrl->bc.supports_alloc_at_data)
-			continue;
-		if (at == CBQRI_CONTROL_REGISTERS_AT_CODE &&
-		    !ctrl->bc.supports_alloc_at_code)
+	for (at = 0; at <= CBQRI_CONTROL_REGISTERS_AT_MASK; at++) {
+		if (!(ctrl->bc.alloc_at_mask & BIT(at)))
 			continue;
 
 		err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
@@ -845,7 +1066,7 @@ static int cbqri_apply_mweight_config(struct cbqri_resctrl_dom *hw_dom,
 			continue;
 
 		/* A legacy reset entry cannot use zero reserved blocks. */
-		if (!cbqri_get_rbwb(ctrl))
+		if (!ctrl->bc.supports_inactive_entry && !cbqri_get_rbwb(ctrl))
 			cbqri_set_rbwb(ctrl, 1);
 
 		/* READ_LIMIT preserves existing reservation and sharing fields. */
@@ -878,13 +1099,8 @@ static int cbqri_read_mweight_config(struct cbqri_resctrl_dom *hw_dom,
 
 	hw_dom->ctrl_val[closid] = U64_MAX;
 	*weight = 0;
-	for (at = CBQRI_CONTROL_REGISTERS_AT_DATA;
-	     at <= CBQRI_CONTROL_REGISTERS_AT_CODE; at++) {
-		if (at == CBQRI_CONTROL_REGISTERS_AT_DATA &&
-		    !ctrl->bc.supports_alloc_at_data)
-			continue;
-		if (at == CBQRI_CONTROL_REGISTERS_AT_CODE &&
-		    !ctrl->bc.supports_alloc_at_code)
+	for (at = 0; at <= CBQRI_CONTROL_REGISTERS_AT_MASK; at++) {
+		if (!(ctrl->bc.alloc_at_mask & BIT(at)))
 			continue;
 		err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
 					closid, at);
@@ -1227,12 +1443,17 @@ static int cbqri_probe_capacity_features(struct cbqri_controller *ctrl)
 
 static int bc_read_caps(struct cbqri_controller *ctrl)
 {
-	u64 reg = cbqri_readq(ctrl, CBQRI_BC_CAPABILITIES_OFF);
+	u64 reg;
+	u8 version;
 
+	reg = cbqri_readq(ctrl, CBQRI_BC_CAPABILITIES_OFF);
 	if (reg == 0)
 		return -ENODEV;
+	version = reg & GENMASK(7, 0);
 	ctrl->ver_minor = reg & CBQRI_BC_CAPABILITIES_VER_MINOR_MASK;
 	ctrl->ver_major = (reg & CBQRI_BC_CAPABILITIES_VER_MAJOR_MASK) >> 4;
+	ctrl->bc.supports_inactive_entry =
+		version == CBQRI_BC_INACTIVE_ENTRY_VERSION;
 	ctrl->bc.nbwblks = (reg >> CBQRI_BC_CAPABILITIES_NBWBLKS_SHIFT) &
 				CBQRI_BC_CAPABILITIES_NBWBLKS_MASK;
 	ctrl->bc.mrbwb = (reg >> CBQRI_BC_CAPABILITIES_MRBWB_SHIFT) &
@@ -1241,9 +1462,10 @@ static int bc_read_caps(struct cbqri_controller *ctrl)
 		pr_warn("%s(): invalid nbwblks=0\n", __func__);
 		return -EINVAL;
 	}
-	pr_debug("version=%d.%d nbwblks=%d mrbwb=%d\n",
+	pr_debug("version=%d.%d nbwblks=%d mrbwb=%d inactive=%d\n",
 		 ctrl->ver_major, ctrl->ver_minor,
-		ctrl->bc.nbwblks, ctrl->bc.mrbwb);
+		ctrl->bc.nbwblks, ctrl->bc.mrbwb,
+		ctrl->bc.supports_inactive_entry);
 	return 0;
 }
 
@@ -1276,28 +1498,37 @@ static int bc_probe_mon(struct cbqri_controller *ctrl)
 
 static int bc_probe_alloc(struct cbqri_controller *ctrl)
 {
-	int err, status;
+	u64 saved, reg;
+	u32 status, read_at;
+	int at;
 
-	err = cbqri_probe_feature(ctrl, CBQRI_BC_ALLOC_CTL_OFF,
-				  CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
-				&status, &ctrl->bc.supports_alloc_at_code);
-	if (err)
-		return err;
-	if (status == CBQRI_BC_ALLOC_CTL_STATUS_SUCCESS) {
-		pr_debug("bc_alloc_ctl is supported\n");
-		ctrl->bc.supports_alloc_op_config_limit = true;
-		ctrl->bc.supports_alloc_op_read_limit = true;
-		ctrl->alloc_capable = true;
-		exposed_alloc_capable = true;
-	} else {
-		pr_debug("bc_alloc_ctl is NOT supported\n");
-		ctrl->bc.supports_alloc_op_config_limit = false;
-		ctrl->bc.supports_alloc_op_read_limit = false;
-		ctrl->alloc_capable = false;
+	saved = cbqri_readq(ctrl, CBQRI_BC_ALLOC_CTL_OFF);
+	ctrl->bc.alloc_at_mask = 0;
+	for (at = 0; at <= CBQRI_CONTROL_REGISTERS_AT_MASK; at++) {
+		reg = (u64)CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT <<
+			CBQRI_CONTROL_REGISTERS_OP_SHIFT;
+		reg |= (u64)at << CBQRI_CONTROL_REGISTERS_AT_SHIFT;
+		cbqri_writeq(ctrl, CBQRI_BC_ALLOC_CTL_OFF, reg);
+		if (cbqri_wait_busy_flag(ctrl, CBQRI_BC_ALLOC_CTL_OFF) < 0)
+			return -EIO;
+		reg = cbqri_readq(ctrl, CBQRI_BC_ALLOC_CTL_OFF);
+		status = (reg >> CBQRI_CONTROL_REGISTERS_STATUS_SHIFT) &
+			 CBQRI_CONTROL_REGISTERS_STATUS_MASK;
+		read_at = (reg >> CBQRI_CONTROL_REGISTERS_AT_SHIFT) &
+			  CBQRI_CONTROL_REGISTERS_AT_MASK;
+		if (status == CBQRI_BC_ALLOC_CTL_STATUS_SUCCESS && read_at == at)
+			ctrl->bc.alloc_at_mask |= BIT(at);
 	}
-	ctrl->bc.supports_alloc_at_data = true;
-	pr_debug("supports_alloc_at_data=%d supports_alloc_at_code=%d\n",
-		 ctrl->bc.supports_alloc_at_data, ctrl->bc.supports_alloc_at_code);
+	saved &= ~(CBQRI_CONTROL_REGISTERS_OP_MASK <<
+		   CBQRI_CONTROL_REGISTERS_OP_SHIFT);
+	cbqri_writeq(ctrl, CBQRI_BC_ALLOC_CTL_OFF, saved);
+	ctrl->bc.supports_alloc_at_data = ctrl->bc.alloc_at_mask & BIT(0);
+	ctrl->bc.supports_alloc_at_code = ctrl->bc.alloc_at_mask & BIT(1);
+	ctrl->alloc_capable = ctrl->bc.supports_alloc_at_data;
+	ctrl->bc.supports_alloc_op_config_limit = ctrl->alloc_capable;
+	ctrl->bc.supports_alloc_op_read_limit = ctrl->alloc_capable;
+	if (ctrl->alloc_capable)
+		exposed_alloc_capable = true;
 	return 0;
 }
 
@@ -1442,17 +1673,25 @@ static int qos_init_domain_ctrlval(struct rdt_resource *r, struct rdt_ctrl_domai
 	def_ctrl = resctrl_get_default_ctrl(r);
 	if (!r->alloc_capable) {
 		for (i = 0; i < hw_res->max_rcid; i++)
-			return 0;
+			hw_dom->ctrl_val[i] = def_ctrl;
+		return 0;
 	}
 
 	for (i = 0; i < hw_res->max_rcid; i++) {
-		if (!i && r->schema_fmt == RESCTRL_SCHEMA_RANGE)
-			def_ctrl = r->membw.max_bw;
-		/* Do not reserve bandwidth for identifiers without a group. */
-		if (r->schema_fmt == RESCTRL_SCHEMA_RANGE && i) {
-			hw_dom->ctrl_val[i] = U64_MAX;
-			continue;
+		def_ctrl = resctrl_get_default_ctrl(r);
+		if (r->schema_fmt == RESCTRL_SCHEMA_RANGE) {
+			if (i == RESCTRL_RESERVED_CLOSID) {
+				def_ctrl = r->membw.max_bw;
+			} else if (cbqri_all_bw_controllers_support_inactive()) {
+				/* Unallocated IDs stay inactive until group creation. */
+				def_ctrl = 0;
+			} else {
+				/* Legacy entries are programmed only when allocated. */
+				hw_dom->ctrl_val[i] = U64_MAX;
+				continue;
+			}
 		}
+
 		hw_dom->ctrl_val[i] = U64_MAX;
 		err = resctrl_arch_update_one(r, d, i, 0, def_ctrl);
 		if (err) {
@@ -1527,9 +1766,34 @@ static void qos_populate_res_fields(struct cbqri_controller *ctrl,
 	res->cache.min_cbm_bits = 1;
 }
 
+static int qos_count_controller_info(void);
+
+static void cbqri_mba_limits(u32 *min_bw, u32 *max_bw)
+{
+	struct cbqri_controller *ctrl;
+	u32 max_pct;
+	int i;
+
+	*min_bw = 1;
+	*max_bw = 80;
+	for (i = 0; i < qos_count_controller_info(); i++) {
+		ctrl = &controllers[i];
+		if (ctrl->ctrl_info->type != CBQRI_CONTROLLER_TYPE_BANDWIDTH ||
+		    !ctrl->alloc_capable)
+			continue;
+		*min_bw = max_t(u32, *min_bw, DIV_ROUND_UP(100U, ctrl->bc.nbwblks));
+		max_pct = ((ctrl->bc.mrbwb + 1U) * 100 - 1) / ctrl->bc.nbwblks;
+		*max_bw = min(*max_bw, max_pct);
+	}
+}
+
 static void qos_populate_mba_fields(struct cbqri_controller *ctrl,
 				    struct rdt_resource *res)
 {
+	bool inactive = cbqri_all_bw_controllers_support_inactive();
+	u32 min_bw, max_bw;
+
+	cbqri_mba_limits(&min_bw, &max_bw);
 	res->mon.num_rmid = ctrl->ctrl_info->mcid_count;
 	res->rid = RDT_RESOURCE_MBA;
 	res->name = (char *)"MB";
@@ -1540,9 +1804,9 @@ static void qos_populate_mba_fields(struct cbqri_controller *ctrl,
 	res->membw.delay_linear = true;
 	res->membw.arch_needs_linear = true;
 	res->membw.throttle_mode = THREAD_THROTTLE_UNDEFINED;
-	res->membw.min_bw = 1;
-	res->membw.max_bw = 80;
-	res->membw.default_bw = res->membw.min_bw;
+	res->membw.min_bw = inactive ? 0 : min_bw;
+	res->membw.max_bw = max_bw;
+	res->membw.default_bw = inactive ? 0 : res->membw.min_bw;
 	res->membw.default_bw_valid = true;
 	res->membw.bw_gran = 1;
 }
@@ -1907,7 +2171,6 @@ static void qos_free_all_domains(void)
 int qos_resctrl_setup(void)
 {
 	int err = 0;
-	int num_controllers;
 	int cache_ctrl = 0;
 	int bw_ctrl = 0;
 	struct cbqri_controller_info *ctrl_info;
@@ -1952,6 +2215,7 @@ err_unmap_controllers:
 	qos_unmap_controllers(num_controllers);
 	kfree(controllers);
 	controllers = NULL;
+	num_controllers = 0;
 
 	return err;
 }
