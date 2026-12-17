@@ -42,6 +42,18 @@ config RISCV_KPROBES_KUNIT
 
          If unsure, say N.
 
+config RISCV_QOS_ASSOC_KUNIT_TEST
+	tristate "KUnit tests for supervisor QoS association" if !KUNIT_ALL_TESTS
+	depends on KUNIT && RISCV_ISA_SSQOSASSOC && SMP && HOTPLUG_CPU
+	default KUNIT_ALL_TESTS
+	help
+	  Test independent allocation and monitoring enables, CPU masks,
+	  invalid identifiers and CPU hotplug against the experimental CSR.
+	  A QEMU hart model with Ssqosassoc is sufficient; no cache or
+	  bandwidth controller is required. See Documentation/dev-tools/kunit/.
+
+	  If unsure, say N.
+
 endif # RUNTIME_TESTING_MENU
 
 endmenu # "arch/riscv/kernel runtime Testing"

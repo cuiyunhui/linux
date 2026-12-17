@@ -16,5 +16,6 @@ RISC-V architecture
     cmodx
     zicfilp
     zicfiss
+    ssqosassoc-poc
 
     features
