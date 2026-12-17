@@ -241,7 +241,8 @@ with respect to allocation:
 		b/w percentage is rounded off to the next
 		control step available on the hardware. The
 		available bandwidth control steps are:
-		min_bandwidth + N * bandwidth_gran.
+		min_bandwidth + N * bandwidth_gran, capped at the maximum
+		bandwidth value.
 
 "delay_linear":
 		Indicates if the delay scale is linear or
@@ -881,8 +882,8 @@ The minimum bandwidth percentage value for each cpu model is predefined
 and can be looked up through "info/MB/min_bandwidth". The bandwidth
 granularity that is allocated is also dependent on the cpu model and can
 be looked up at "info/MB/bandwidth_gran". The available bandwidth
-control steps are: min_bw + N * bw_gran. Intermediate values are rounded
-to the next control step available on the hardware.
+control steps are min_bw + N * bw_gran, capped at the maximum bandwidth
+value. Intermediate values are rounded up to the next control step.
 
 The bandwidth throttling is a core specific mechanism on some of Intel
 SKUs. Using a high bandwidth and a low bandwidth setting on two threads
