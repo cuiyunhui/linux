@@ -11,6 +11,7 @@ RISC-V architecture
     vm-layout
     hwprobe
     patch-acceptance
+   cbqri-inactive-entry
     uabi
     vector
     cmodx
