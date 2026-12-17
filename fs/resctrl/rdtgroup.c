@@ -1188,6 +1188,27 @@ static int rdt_last_cmd_status_show(struct kernfs_open_file *of,
 	return 0;
 }
 
+/* Compatibility with the older inactive-entry PoC baseline. */
+static void info_kn_unlock(struct kernfs_node *kn)
+{
+	mutex_unlock(&rdtgroup_mutex);
+	cpus_read_unlock();
+	kernfs_unbreak_active_protection(kn);
+	kernfs_put(kn);
+}
+
+static bool info_kn_lock(struct kernfs_node *kn)
+{
+	kernfs_get(kn);
+	kernfs_break_active_protection(kn);
+	cpus_read_lock();
+	mutex_lock(&rdtgroup_mutex);
+	if (resctrl_mounted)
+		return true;
+	info_kn_unlock(kn);
+	return false;
+}
+
 /* Names used in info/kernel_mode; indexed by enum resctrl_kernel_mode */
 static const char * const resctrl_kmode_str[] = {
 	[RESCTRL_INHERIT_USER]		= "inherit_user",
