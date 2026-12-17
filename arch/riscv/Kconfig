@@ -608,6 +608,16 @@ config RISCV_ISA_SSQOSID
 	  cache partitioning scheme and use the MCID to track how much
 	  cache a process, or a group of processes, is using.
 
+config RISCV_ISA_SSQOSASSOC
+	bool "Experimental supervisor QoS association support"
+	depends on MMU && RISCV_ISA_SSQOSID
+	default y
+	help
+	  Select independent RCID and/or MCID values in host S-mode using
+	  the experimental Ssqosassoc CSR. No cache or bandwidth controller
+	  is required. Each identifier can inherit the task's Ssqosid value
+	  independently. The CSR encoding is provisional for this PoC.
+
 config RISCV_ISA_SV48
 	bool "Page-Based 48-bit Virtual-Memory System"
 	depends on 64BIT && MMU

@@ -24,6 +24,7 @@
 #include <linux/jump_label.h>
 #include <linux/gcd.h>
 
+#include <asm/qos_assoc.h>
 #include <asm/acpi.h>
 #include <asm/alternative.h>
 #include <asm/cacheflush.h>
@@ -354,6 +355,7 @@ void __init setup_arch(char **cmdline_p)
 	riscv_init_cbo_blocksizes();
 	riscv_fill_hwcap();
 	apply_boot_alternatives();
+	riscv_qos_boot_reset();
 	init_rt_signal_env();
 
 	if (IS_ENABLED(CONFIG_RISCV_ISA_ZICBOM) &&

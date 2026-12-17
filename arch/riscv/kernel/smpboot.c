@@ -26,6 +26,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/sched/mm.h>
 
+#include <asm/qos_assoc.h>
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
 #include <asm/irq.h>
@@ -240,6 +241,7 @@ asmlinkage __visible void smp_callin(void)
 #endif
 
 	store_cpu_topology(curr_cpuid);
+	riscv_qos_cpu_init();
 	notify_cpu_starting(curr_cpuid);
 
 	riscv_ipi_enable();

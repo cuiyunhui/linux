@@ -365,6 +365,11 @@
 #define CSR_SIP			0x144
 #define CSR_SATP		0x180
 #define CSR_SRMCFG		0x181
+#define CSR_SRMCFG_ASSOC	0x182 /* Experimental Ssqosassoc CSR address */
+
+#define SRMCFG_ASSOC_RCID_EN	(_AC(1, UL) << 12)
+#define SRMCFG_ASSOC_MCID_EN	(_AC(1, UL) << 28)
+#define SRMCFG_ASSOC_EN		(_AC(1, UL) << 31)
 
 #define CSR_STIMECMP		0x14D
 #define CSR_STIMECMPH		0x15D
