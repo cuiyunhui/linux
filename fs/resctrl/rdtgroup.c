@@ -78,6 +78,15 @@ static void mon_put_kn_priv(void);
 
 struct dentry *debugfs_resctrl;
 
+static struct resctrl_kmode_cfg resctrl_kmode = {
+	.supported = { BIT(RESCTRL_INHERIT_USER) },
+	.active = RESCTRL_INHERIT_USER,
+	.ctrl = KMODE_ASSIGN,
+	.mon = KMODE_ASSIGN,
+	.rdtgrp = &rdtgroup_default,
+	.cpu_mask = CPU_MASK_NONE,
+};
+
 /*
  * Memory bandwidth monitoring event to use for the default CTRL_MON group
  * and each new CTRL_MON group created by the user.  Only relevant when
@@ -307,6 +316,9 @@ static int rdtgroup_add_file(struct kernfs_node *parent_kn, struct rftype *rft)
 		return ret;
 	}
 
+	if (rft->hidden)
+		kernfs_show(kn, false);
+
 	return 0;
 }
 
@@ -380,6 +392,193 @@ static int rdtgroup_cpus_show(struct kernfs_open_file *of,
 	rdtgroup_kn_unlock(of->kn);
 
 	return ret;
+}
+
+/*
+ * Check if @rdtgrp is backing the RESCTRL_GLOBAL_ENABLE_PER_CPU kernel mode.
+ * Caller must hold rdtgroup_mutex.
+ */
+static bool rdtgroup_backs_kmode_global(struct rdtgroup *rdtgrp)
+{
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	return resctrl_kmode.active == RESCTRL_GLOBAL_ENABLE_PER_CPU &&
+	       resctrl_kmode.rdtgrp == rdtgrp;
+}
+
+/*
+ * Display the CPUs on which the RESCTRL_GLOBAL_ENABLE_PER_CPU kernel mode
+ * is enabled.
+ * Supports both "kmode_cpus" (bitmap format) and "kmode_cpus_list"
+ * (range list format); the output format is selected accordingly.
+ *
+ * Return: 0 on success, or -ENOENT if the group was removed or does not
+ * back the active RESCTRL_GLOBAL_ENABLE_PER_CPU kernel mode.
+ */
+static int rdtgroup_kmode_cpus_show(struct kernfs_open_file *of,
+				    struct seq_file *s, void *v)
+{
+	struct rdtgroup *rdtgrp;
+	int ret = 0;
+
+	rdtgrp = rdtgroup_kn_lock_live(of->kn);
+	if (!rdtgrp) {
+		ret = -ENOENT;
+		goto out_unlock;
+	}
+
+	/*
+	 * Hiding the file does not wait for a reader blocked on
+	 * rdtgroup_mutex. By the time the mutex is acquired, the kernel
+	 * mode may have been deactivated or moved to a different group.
+	 */
+	if (!rdtgroup_backs_kmode_global(rdtgrp)) {
+		rdt_last_cmd_puts("Group is not backing the global_enable_per_cpu kernel mode\n");
+		ret = -ENOENT;
+		goto out_unlock;
+	}
+
+	seq_printf(s, is_cpu_list(of) ? "%*pbl\n" : "%*pb\n",
+		   cpumask_pr_args(&resctrl_kmode.cpu_mask));
+
+out_unlock:
+	rdtgroup_kn_unlock(of->kn);
+
+	return ret;
+}
+
+static void resctrl_configure_kmode_global(const struct cpumask *mask,
+					   struct rdtgroup *rdtgrp,
+					   bool enable)
+{
+	resctrl_arch_configure_kmode_global(mask, rdtgrp->closid,
+					    resctrl_arch_alloc_capable() &&
+					    resctrl_kmode.ctrl == KMODE_ASSIGN,
+					    rdtgrp->mon.rmid,
+					    resctrl_arch_mon_capable() &&
+					    resctrl_kmode.mon == KMODE_ASSIGN,
+					    enable);
+}
+
+/**
+ * kmode_cpus_write() - Set the CPUs on which the kernel mode is enabled
+ * @rdtgrp:	Resctrl group backing the active kernel mode.
+ * @newmask:	New CPUs on which the kernel mode is enabled.
+ * @tmpmask:	Caller-allocated scratch cpumask used to compute the
+ *		incremental enable/disable deltas.
+ *
+ * Enable the kernel mode on CPUs added to the mask and disable it on
+ * CPUs removed from the mask.
+ */
+static void kmode_cpus_write(struct rdtgroup *rdtgrp,
+			     cpumask_var_t newmask, cpumask_var_t tmpmask)
+{
+	/* CPUs dropped from the mask: old & ~newmask. */
+	cpumask_andnot(tmpmask, &resctrl_kmode.cpu_mask, newmask);
+	if (!cpumask_empty(tmpmask))
+		resctrl_configure_kmode_global(tmpmask, rdtgrp, false);
+
+	/* CPUs newly added: newmask & ~old. */
+	cpumask_andnot(tmpmask, newmask, &resctrl_kmode.cpu_mask);
+	if (!cpumask_empty(tmpmask))
+		resctrl_configure_kmode_global(tmpmask, rdtgrp, true);
+
+	cpumask_copy(&resctrl_kmode.cpu_mask, newmask);
+}
+
+/**
+ * rdtgroup_kmode_cpus_write() - Write kmode_cpus or kmode_cpus_list
+ * @of: kernfs open file
+ * @buf: CPU bitmask or list from userspace
+ * @nbytes: length of @buf
+ * @off: unused
+ *
+ * Set the CPUs on which the kernel mode backed by this group is enabled.
+ *
+ * Return: @nbytes on success, negative errno on error.
+ */
+static ssize_t rdtgroup_kmode_cpus_write(struct kernfs_open_file *of,
+					 char *buf, size_t nbytes, loff_t off)
+{
+	cpumask_var_t tmpmask = CPUMASK_VAR_NULL, newmask = CPUMASK_VAR_NULL;
+	struct rdtgroup *rdtgrp;
+	int ret;
+
+	rdtgrp = rdtgroup_kn_lock_live(of->kn);
+	if (!rdtgrp) {
+		ret = -ENOENT;
+		goto out_unlock;
+	}
+
+	if (!buf) {
+		rdt_last_cmd_printf("%s: Invalid input\n",
+				    is_cpu_list(of) ? "kmode_cpus_list" :
+						      "kmode_cpus");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	if (!zalloc_cpumask_var(&tmpmask, GFP_KERNEL) ||
+	    !zalloc_cpumask_var(&newmask, GFP_KERNEL)) {
+		rdt_last_cmd_printf("%s: Kernel allocation failure\n",
+				    is_cpu_list(of) ? "kmode_cpus_list" :
+						      "kmode_cpus");
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	if (!rdtgroup_backs_kmode_global(rdtgrp)) {
+		rdt_last_cmd_puts("Group is not backing the global_enable_per_cpu kernel mode\n");
+		ret = -EINVAL;
+		goto out_free;
+	}
+
+	if (is_cpu_list(of))
+		ret = cpulist_parse(buf, newmask);
+	else
+		ret = cpumask_parse(buf, newmask);
+
+	if (ret) {
+		rdt_last_cmd_puts("Bad CPU list/mask\n");
+		goto out_free;
+	}
+
+	/* The kernel mode is only enabled on online CPUs. */
+	cpumask_andnot(tmpmask, newmask, cpu_online_mask);
+	if (!cpumask_empty(tmpmask)) {
+		rdt_last_cmd_puts("Can only assign online CPUs\n");
+		ret = -EINVAL;
+		goto out_free;
+	}
+
+	kmode_cpus_write(rdtgrp, newmask, tmpmask);
+
+out_free:
+	free_cpumask_var(tmpmask);
+	free_cpumask_var(newmask);
+out_unlock:
+	rdtgroup_kn_unlock(of->kn);
+
+	return ret ?: nbytes;
+}
+
+/*
+ * resctrl_reset_kmode_global() - Reset the kernel mode configuration of CPUs
+ * @mask:	CPUs to reset.
+ *
+ * Program the default configuration on @mask: the reserved CLOSID and RMID,
+ * not assigned to kernel work, with RESCTRL_GLOBAL_ENABLE_PER_CPU disabled.
+ *
+ * While the mode is active, every online CPU holds the same configuration
+ * and only whether the mode is enabled differs per CPU. While it is not
+ * active, the configuration is the default.
+ */
+static void resctrl_reset_kmode_global(const struct cpumask *mask)
+{
+	resctrl_arch_configure_kmode_global(mask,
+					    RESCTRL_RESERVED_CLOSID, false,
+					    RESCTRL_RESERVED_RMID, false,
+					    false);
 }
 
 /*
@@ -989,6 +1188,463 @@ static int rdt_last_cmd_status_show(struct kernfs_open_file *of,
 	return 0;
 }
 
+/* Names used in info/kernel_mode; indexed by enum resctrl_kernel_mode */
+static const char * const resctrl_kmode_str[] = {
+	[RESCTRL_INHERIT_USER]		= "inherit_user",
+	[RESCTRL_GLOBAL_ENABLE_PER_CPU]	= "global_enable_per_cpu"
+};
+
+static_assert(ARRAY_SIZE(resctrl_kmode_str) == RESCTRL_NUM_KERNEL_MODES);
+
+static const char *resctrl_kmode_state_str(enum kmode_state state)
+{
+	return state == KMODE_ASSIGN ? "assign" : "inherit";
+}
+
+static void resctrl_kmode_group_path(struct rdtgroup *rdtgrp,
+				     const char **ctrl, const char **mon)
+{
+	if (rdtgrp->type == RDTMON_GROUP) {
+		*ctrl = rdt_kn_name(rdtgrp->mon.parent->kn);
+		*mon = rdt_kn_name(rdtgrp->kn);
+	} else {
+		*ctrl = rdt_kn_name(rdtgrp->kn);
+		*mon = "";
+	}
+}
+
+/**
+ * resctrl_kernel_mode_show() - Display supported and active kernel modes
+ * @of:		kernfs open file
+ * @seq:	output seq_file
+ * @v:		unused
+ *
+ * Lists one line per mode and brackets the active mode. inherit_user
+ * has no parameters. global_enable_per_cpu prints ctrl= only when
+ * allocation is supported and mon= only when monitoring is supported,
+ * then group=. The MON group is included in group= only when monitoring
+ * is supported and mon is assign.
+ *
+ * Return: 0 on success, or -ENOENT on error.
+ */
+static int resctrl_kernel_mode_show(struct kernfs_open_file *of,
+				    struct seq_file *seq, void *v)
+{
+	const char *ctrl_grp, *mon_grp;
+	enum resctrl_kernel_mode mode;
+	bool active;
+
+	if (!info_kn_lock(of->kn))
+		return -ENOENT;
+
+	for (mode = 0; mode < RESCTRL_NUM_KERNEL_MODES; mode++) {
+		if (!test_bit(mode, resctrl_kmode.supported))
+			continue;
+
+		active = resctrl_kmode.active == mode;
+
+		seq_printf(seq, active ? "[%s" : "%s", resctrl_kmode_str[mode]);
+
+		if (mode == RESCTRL_GLOBAL_ENABLE_PER_CPU) {
+			resctrl_kmode_group_path(resctrl_kmode.rdtgrp,
+						 &ctrl_grp, &mon_grp);
+
+			seq_putc(seq, ':');
+			if (resctrl_arch_alloc_capable())
+				seq_printf(seq, "ctrl=%s;",
+					   resctrl_kmode_state_str(resctrl_kmode.ctrl));
+			if (resctrl_arch_mon_capable())
+				seq_printf(seq, "mon=%s;",
+					   resctrl_kmode_state_str(resctrl_kmode.mon));
+			seq_printf(seq, "group=%s/", ctrl_grp);
+			if (resctrl_arch_mon_capable() &&
+			    resctrl_kmode.mon == KMODE_ASSIGN)
+				seq_printf(seq, "%s/", mon_grp);
+		}
+
+		seq_puts(seq, active ? "]\n" : "\n");
+	}
+
+	info_kn_unlock(of->kn);
+
+	return 0;
+}
+
+/* Show or hide kmode_cpus and kmode_cpus_list on @rdtgrp. */
+static void rdtgroup_kmode_global_files_show(struct rdtgroup *rdtgrp, bool show)
+{
+	struct kernfs_node *kn_file;
+
+	kn_file = kernfs_find_and_get(rdtgrp->kn, "kmode_cpus");
+	if (kn_file) {
+		kernfs_show(kn_file, show);
+		kernfs_put(kn_file);
+	}
+
+	kn_file = kernfs_find_and_get(rdtgrp->kn, "kmode_cpus_list");
+	if (kn_file) {
+		kernfs_show(kn_file, show);
+		kernfs_put(kn_file);
+	}
+}
+
+/*
+ * resctrl_kmode_global_online_cpu() - Enable kernel mode on @cpu
+ * @cpu: CPU that has just been brought online
+ *
+ * When RESCTRL_GLOBAL_ENABLE_PER_CPU is active, program the CLOSID and/or
+ * RMID of the backing resource group on @cpu, enable the mode on it, and add
+ * it to the CPUs on which the mode is enabled.
+ *
+ * When the mode is not active nothing is needed. All online CPUs hold the
+ * default configuration.
+ */
+static void resctrl_kmode_global_online_cpu(unsigned int cpu)
+{
+	if (resctrl_kmode.active != RESCTRL_GLOBAL_ENABLE_PER_CPU)
+		return;
+
+	resctrl_configure_kmode_global(cpumask_of(cpu), resctrl_kmode.rdtgrp, true);
+
+	cpumask_set_cpu(cpu, &resctrl_kmode.cpu_mask);
+}
+
+/*
+ * resctrl_kmode_global_offline_cpu() - Reset the kernel mode configuration
+ *					of @cpu
+ * @cpu: CPU being taken offline.
+ *
+ * When RESCTRL_GLOBAL_ENABLE_PER_CPU is active, remove @cpu from the CPUs on
+ * which the mode is enabled and return it to the default configuration. A CPU
+ * on which the mode is disabled holds the same configuration as the CPUs on
+ * which it is enabled and is thus also reset.
+ */
+static void resctrl_kmode_global_offline_cpu(unsigned int cpu)
+{
+	if (resctrl_kmode.active != RESCTRL_GLOBAL_ENABLE_PER_CPU)
+		return;
+
+	cpumask_clear_cpu(cpu, &resctrl_kmode.cpu_mask);
+
+	resctrl_reset_kmode_global(cpumask_of(cpu));
+}
+
+/*
+ * rdtgroup_kmode_global_deactivate() - Deactivate global kernel mode
+ * @rdtgrp: Resctrl group backing the active kernel mode.
+ *
+ * If @rdtgrp backs the active RESCTRL_GLOBAL_ENABLE_PER_CPU kernel mode,
+ * reset the default configuration on all online CPUs, clear the CPUs on
+ * which the mode is enabled, and make RESCTRL_INHERIT_USER the active mode
+ * with the default group as its backing group. Kernel work then uses the
+ * allocation and monitoring of the user task again.
+ */
+static void rdtgroup_kmode_global_deactivate(struct rdtgroup *rdtgrp)
+{
+	if (!rdtgroup_backs_kmode_global(rdtgrp))
+		return;
+
+	resctrl_reset_kmode_global(cpu_online_mask);
+	cpumask_clear(&resctrl_kmode.cpu_mask);
+	rdtgroup_kmode_global_files_show(rdtgrp, false);
+
+	resctrl_kmode.active = RESCTRL_INHERIT_USER;
+	resctrl_kmode.rdtgrp = &rdtgroup_default;
+	resctrl_kmode.ctrl = KMODE_ASSIGN;
+	resctrl_kmode.mon = KMODE_ASSIGN;
+}
+
+/*
+ * rdtgroup_kmode_global_activate() - Activate global kernel mode
+ * @rdtgrp:	Resctrl group to back the kernel mode.
+ * @ctrl:	Whether the CLOSID of @rdtgrp is assigned to kernel work.
+ * @mon:	Whether the RMID of @rdtgrp is assigned to kernel work.
+ *
+ * Make RESCTRL_GLOBAL_ENABLE_PER_CPU the active kernel mode backed by
+ * @rdtgrp, program it on every online CPU, and record the online CPUs as the
+ * CPUs on which the mode is enabled.
+ */
+static void rdtgroup_kmode_global_activate(struct rdtgroup *rdtgrp,
+					   enum kmode_state ctrl,
+					   enum kmode_state mon)
+{
+	resctrl_kmode.active = RESCTRL_GLOBAL_ENABLE_PER_CPU;
+	resctrl_kmode.ctrl = ctrl;
+	resctrl_kmode.mon = mon;
+	resctrl_kmode.rdtgrp = rdtgrp;
+
+	cpumask_copy(&resctrl_kmode.cpu_mask, cpu_online_mask);
+	resctrl_configure_kmode_global(&resctrl_kmode.cpu_mask, rdtgrp, true);
+	rdtgroup_kmode_global_files_show(rdtgrp, true);
+}
+
+static int resctrl_kmode_parse_state(char *val, enum kmode_state *state)
+{
+	if (!strcmp(val, "assign")) {
+		*state = KMODE_ASSIGN;
+		return 0;
+	}
+	if (!strcmp(val, "inherit")) {
+		*state = KMODE_INHERIT;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/*
+ * Find the resource group named by @group, "<CTRL_MON>/" or
+ * "<CTRL_MON>/<MON>/". An empty <CTRL_MON> selects the default group. An
+ * empty or missing <MON> selects the <CTRL_MON> group itself.
+ */
+static int resctrl_kmode_parse_group(char *group, struct rdtgroup **rdtgrp)
+{
+	struct rdtgroup *rdtg, *parent = &rdtgroup_default;
+	char *ctrl, *mon;
+	size_t len;
+
+	len = strlen(group);
+	if (!len || group[len - 1] != '/') {
+		rdt_last_cmd_puts("Group must be <CTRL_MON>/ or <CTRL_MON>/<MON>/\n");
+		return -EINVAL;
+	}
+	group[len - 1] = '\0';
+
+	ctrl = strsep(&group, "/");
+	mon = strsep(&group, "/");
+	if (group) {
+		rdt_last_cmd_puts("Group must be <CTRL_MON>/ or <CTRL_MON>/<MON>/\n");
+		return -EINVAL;
+	}
+
+	if (ctrl[0] != '\0') {
+		parent = NULL;
+		list_for_each_entry(rdtg, &rdt_all_groups, rdtgroup_list) {
+			if (!strcmp(rdt_kn_name(rdtg->kn), ctrl)) {
+				parent = rdtg;
+				break;
+			}
+		}
+	}
+	if (!parent)
+		goto not_found;
+
+	if (!mon || mon[0] == '\0') {
+		*rdtgrp = parent;
+		return 0;
+	}
+
+	list_for_each_entry(rdtg, &parent->mon.crdtgrp_list, mon.crdtgrp_list) {
+		if (!strcmp(rdt_kn_name(rdtg->kn), mon)) {
+			*rdtgrp = rdtg;
+			return 0;
+		}
+	}
+
+not_found:
+	rdt_last_cmd_puts("Group not found\n");
+	return -EINVAL;
+}
+
+static int resctrl_kmode_parse_parameters(char *params, enum kmode_state *ctrl,
+					  enum kmode_state *mon,
+					  struct rdtgroup **rdtgrp)
+{
+	char *key, *tok;
+	size_t len;
+
+	while (params) {
+		params = skip_spaces(params);
+
+		/* group= is the last parameter and its value may contain ';'. */
+		len = str_has_prefix(params, "group=");
+		if (len)
+			return resctrl_kmode_parse_group(params + len, rdtgrp);
+
+		tok = strsep(&params, ";");
+		key = strim(strsep(&tok, "="));
+		/* Skip a blank segment, such as a trailing ';' or no parameters. */
+		if (!tok && key[0] == '\0')
+			continue;
+		/* A parameter needs a non-empty key followed by '=' and a value. */
+		if (!tok || key[0] == '\0') {
+			rdt_last_cmd_puts("Kernel mode parameter must be <key>=<value>\n");
+			return -EINVAL;
+		}
+
+		tok = strim(tok);
+
+		if (!strcmp(key, "ctrl")) {
+			if (!ctrl) {
+				rdt_last_cmd_puts("ctrl= is not supported\n");
+				return -EINVAL;
+			}
+			if (resctrl_kmode_parse_state(tok, ctrl)) {
+				rdt_last_cmd_puts("Invalid ctrl= parameter\n");
+				return -EINVAL;
+			}
+		} else if (!strcmp(key, "mon")) {
+			if (!mon) {
+				rdt_last_cmd_puts("mon= is not supported\n");
+				return -EINVAL;
+			}
+			if (resctrl_kmode_parse_state(tok, mon)) {
+				rdt_last_cmd_puts("Invalid mon= parameter\n");
+				return -EINVAL;
+			}
+		} else {
+			rdt_last_cmd_puts("Unsupported kernel mode parameter\n");
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Validate the configuration of RESCTRL_GLOBAL_ENABLE_PER_CPU. @ctrl and
+ * @mon are NULL for a feature the system does not support.
+ */
+static int resctrl_kmode_global_validate(struct rdtgroup *rdtgrp,
+					 enum kmode_state *ctrl,
+					 enum kmode_state *mon)
+{
+	bool ctrl_inherit = !ctrl || *ctrl == KMODE_INHERIT;
+	bool mon_inherit = !mon || *mon == KMODE_INHERIT;
+
+	if (mon_inherit && rdtgrp->type == RDTMON_GROUP) {
+		rdt_last_cmd_puts("A monitor group requires mon=assign parameter\n");
+		return -EINVAL;
+	}
+	/*
+	 * The CLOSID is shared with the tasks of the control group only when
+	 * it is assigned, so the group mode matters only then.
+	 */
+	if (!ctrl_inherit && rdtgrp->mode != RDT_MODE_SHAREABLE) {
+		rdt_last_cmd_puts("The group is not in shareable mode\n");
+		return -EINVAL;
+	}
+	if (!ctrl_inherit && rdtgrp->type == RDTMON_GROUP &&
+	    rdtgrp->mon.parent->mode != RDT_MODE_SHAREABLE) {
+		rdt_last_cmd_puts("The parent group is not in shareable mode\n");
+		return -EINVAL;
+	}
+	if (ctrl_inherit && mon_inherit) {
+		rdt_last_cmd_puts("At least one supported ctrl= or mon= must be assign\n");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/**
+ * resctrl_kernel_mode_write() - Set the active kernel mode
+ * @of:		kernfs open file
+ * @buf:	Kernel mode line written by user space
+ * @nbytes:	length of @buf
+ * @off:	unused
+ *
+ * Return: @nbytes on success, negative errno on error.
+ */
+static ssize_t resctrl_kernel_mode_write(struct kernfs_open_file *of,
+					 char *buf, size_t nbytes, loff_t off)
+{
+	enum kmode_state ctrl_state, mon_state;
+	enum kmode_state *ctrl = NULL, *mon = NULL;
+	enum resctrl_kernel_mode mode;
+	char *mode_str, *params;
+	struct rdtgroup *rdtgrp;
+	int ret = 0;
+
+	if (!info_kn_lock(of->kn))
+		return -ENOENT;
+
+	rdt_last_cmd_clear();
+
+	if (nbytes == 0 || buf[nbytes - 1] != '\n') {
+		rdt_last_cmd_puts("kernel_mode: Invalid input\n");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	buf[nbytes - 1] = '\0';
+
+	mode_str = strsep(&buf, ":");
+	mode_str = strim(mode_str);
+	params = buf;
+
+	for (mode = 0; mode < RESCTRL_NUM_KERNEL_MODES; mode++) {
+		if (!strcmp(mode_str, resctrl_kmode_str[mode]))
+			break;
+	}
+	if (mode == RESCTRL_NUM_KERNEL_MODES) {
+		rdt_last_cmd_puts("Unknown kernel mode\n");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	if (!test_bit(mode, resctrl_kmode.supported)) {
+		rdt_last_cmd_puts("Kernel mode not available\n");
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+
+	if (mode == RESCTRL_INHERIT_USER) {
+		/* "inherit_user" does not support parameters */
+		if (params && strim(params)[0] != '\0') {
+			rdt_last_cmd_puts("Unsupported parameter\n");
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		if (resctrl_kmode.active == RESCTRL_GLOBAL_ENABLE_PER_CPU)
+			rdtgroup_kmode_global_deactivate(resctrl_kmode.rdtgrp);
+		goto out_unlock;
+	}
+
+	/*
+	 * Parameters that are not written keep the values of the active
+	 * RESCTRL_GLOBAL_ENABLE_PER_CPU configuration. resctrl_kmode holds
+	 * the defaults while RESCTRL_GLOBAL_ENABLE_PER_CPU is not active.
+	 */
+	ctrl_state = resctrl_kmode.ctrl;
+	mon_state = resctrl_kmode.mon;
+	rdtgrp = resctrl_kmode.rdtgrp;
+
+	/*
+	 * Only the features the system supports have a state. The state of an
+	 * unsupported feature is NULL and cannot be set by user space.
+	 */
+	if (resctrl_arch_alloc_capable())
+		ctrl = &ctrl_state;
+	if (resctrl_arch_mon_capable())
+		mon = &mon_state;
+
+	if (params) {
+		ret = resctrl_kmode_parse_parameters(params, ctrl, mon, &rdtgrp);
+		if (ret)
+			goto out_unlock;
+	}
+
+	ret = resctrl_kmode_global_validate(rdtgrp, ctrl, mon);
+	if (ret)
+		goto out_unlock;
+
+	if (resctrl_kmode.active == RESCTRL_GLOBAL_ENABLE_PER_CPU &&
+	    resctrl_kmode.rdtgrp == rdtgrp &&
+	    resctrl_kmode.ctrl == ctrl_state && resctrl_kmode.mon == mon_state)
+		goto out_unlock;
+
+	/*
+	 * Activating reprograms every online CPU. Deactivate first only when
+	 * the backing group changes.
+	 */
+	if (resctrl_kmode.active == RESCTRL_GLOBAL_ENABLE_PER_CPU &&
+	    resctrl_kmode.rdtgrp != rdtgrp)
+		rdtgroup_kmode_global_deactivate(resctrl_kmode.rdtgrp);
+
+	rdtgroup_kmode_global_activate(rdtgrp, ctrl_state, mon_state);
+
+out_unlock:
+	info_kn_unlock(of->kn);
+	return ret ?: nbytes;
+}
+
 void *rdt_kn_parent_priv(struct kernfs_node *kn)
 {
 	/*
@@ -1442,6 +2098,24 @@ static bool rdtgroup_mode_test_exclusive(struct rdtgroup *rdtgrp)
 	return true;
 }
 
+/* True when @rdtgrp or one of its monitor groups backs the kernel mode. */
+static bool rdtgroup_has_kmode_global(struct rdtgroup *rdtgrp)
+{
+	struct rdtgroup *child;
+
+	if (rdtgroup_backs_kmode_global(rdtgrp))
+		return true;
+
+	if (rdtgrp->type != RDTCTRL_GROUP)
+		return false;
+
+	list_for_each_entry(child, &rdtgrp->mon.crdtgrp_list, mon.crdtgrp_list)
+		if (rdtgroup_backs_kmode_global(child))
+			return true;
+
+	return false;
+}
+
 /*
  * rdtgroup_mode_write - Modify the resource group's mode
  */
@@ -1476,6 +2150,12 @@ static ssize_t rdtgroup_mode_write(struct kernfs_open_file *of,
 
 	if (mode == RDT_MODE_PSEUDO_LOCKED) {
 		rdt_last_cmd_puts("Cannot change pseudo-locked group\n");
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (rdtgroup_has_kmode_global(rdtgrp)) {
+		rdt_last_cmd_puts("Cannot change mode for kernel mode backing group\n");
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1895,6 +2575,14 @@ static struct rftype res_common_files[] = {
 		.fflags		= RFTYPE_TOP_INFO,
 	},
 	{
+		.name		= "kernel_mode",
+		.mode		= 0644,
+		.kf_ops		= &rdtgroup_kf_single_ops,
+		.seq_show	= resctrl_kernel_mode_show,
+		.write		= resctrl_kernel_mode_write,
+		.fflags		= RFTYPE_TOP_INFO,
+	},
+	{
 		.name		= "mbm_assign_on_mkdir",
 		.mode		= 0644,
 		.kf_ops		= &rdtgroup_kf_single_ops,
@@ -2070,6 +2758,25 @@ static struct rftype res_common_files[] = {
 		.fflags		= RFTYPE_BASE,
 	},
 	{
+		.name		= "kmode_cpus",
+		.mode		= 0644,
+		.hidden		= true,
+		.kf_ops		= &rdtgroup_kf_single_ops,
+		.write		= rdtgroup_kmode_cpus_write,
+		.seq_show	= rdtgroup_kmode_cpus_show,
+		.fflags		= RFTYPE_BASE,
+	},
+	{
+		.name		= "kmode_cpus_list",
+		.mode		= 0644,
+		.hidden		= true,
+		.kf_ops		= &rdtgroup_kf_single_ops,
+		.write		= rdtgroup_kmode_cpus_write,
+		.seq_show	= rdtgroup_kmode_cpus_show,
+		.flags		= RFTYPE_FLAGS_CPUS_LIST,
+		.fflags		= RFTYPE_BASE,
+	},
+	{
 		.name		= "tasks",
 		.mode		= 0644,
 		.kf_ops		= &rdtgroup_kf_single_ops,
@@ -2214,6 +2921,12 @@ static void io_alloc_init(void)
 		resctrl_file_fflags_init("io_alloc_cbm",
 					 RFTYPE_CTRL_INFO | RFTYPE_RES_CACHE);
 	}
+}
+
+void resctrl_set_kmode_support(enum resctrl_kernel_mode kmode)
+{
+	if (kmode < RESCTRL_NUM_KERNEL_MODES)
+		__set_bit(kmode, resctrl_kmode.supported);
 }
 
 void resctrl_file_fflags_init(const char *config, unsigned long fflags)
@@ -3065,6 +3778,7 @@ static void free_all_child_rdtgrp(struct rdtgroup *rdtgrp)
 
 	head = &rdtgrp->mon.crdtgrp_list;
 	list_for_each_entry_safe(sentry, stmp, head, mon.crdtgrp_list) {
+		rdtgroup_kmode_global_deactivate(sentry);
 		rdtgroup_unassign_cntrs(sentry);
 		free_rmid(sentry->closid, sentry->mon.rmid);
 		list_del(&sentry->mon.crdtgrp_list);
@@ -3102,6 +3816,7 @@ static void rmdir_all_sub(void)
 		cpumask_or(&rdtgroup_default.cpu_mask,
 			   &rdtgroup_default.cpu_mask, &rdtgrp->cpu_mask);
 
+		rdtgroup_kmode_global_deactivate(rdtgrp);
 		rdtgroup_unassign_cntrs(rdtgrp);
 
 		if (rdtgrp->mode == RDT_MODE_PSEUDO_LOCKSETUP ||
@@ -3197,6 +3912,7 @@ static void resctrl_fs_teardown(void)
 		return;
 
 	rmdir_all_sub();
+	rdtgroup_kmode_global_deactivate(&rdtgroup_default);
 	rdtgroup_unassign_cntrs(&rdtgroup_default);
 	mon_put_kn_priv();
 	rdt_pseudo_lock_release();
@@ -4000,6 +4716,8 @@ static int rdtgroup_rmdir_mon(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 	u32 closid, rmid;
 	int cpu;
 
+	rdtgroup_kmode_global_deactivate(rdtgrp);
+
 	/* Give any tasks back to the parent group */
 	rdt_move_group_tasks(rdtgrp, prdtgrp, tmpmask);
 
@@ -4049,6 +4767,8 @@ static int rdtgroup_rmdir_ctrl(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 {
 	u32 closid, rmid;
 	int cpu, ret;
+
+	rdtgroup_kmode_global_deactivate(rdtgrp);
 
 	/* Give any tasks back to the default group */
 	rdt_move_group_tasks(rdtgrp, &rdtgroup_default, tmpmask);
@@ -4243,6 +4963,19 @@ static int rdtgroup_rename(struct kernfs_node *kn,
 	if (!cpumask_empty(&rdtgrp->cpu_mask) &&
 	    rdtgrp->mon.parent != new_prdtgrp) {
 		rdt_last_cmd_puts("Cannot move a MON group that monitors CPUs\n");
+		ret = -EPERM;
+		goto out;
+	}
+
+	/*
+	 * Changing the parent of a group backing the active kernel mode changes
+	 * the effective CLOSID and/or RMID configuration applied to kernel work.
+	 * Reject such moves and require kernel mode to be reconfigured explicitly
+	 * instead.
+	 */
+	if (rdtgroup_backs_kmode_global(rdtgrp) &&
+	    rdtgrp->mon.parent != new_prdtgrp) {
+		rdt_last_cmd_puts("Cannot move a group that backs kernel mode\n");
 		ret = -EPERM;
 		goto out;
 	}
@@ -4527,6 +5260,7 @@ void resctrl_online_cpu(unsigned int cpu)
 	mutex_lock(&rdtgroup_mutex);
 	/* The CPU is set in default rdtgroup after online. */
 	cpumask_set_cpu(cpu, &rdtgroup_default.cpu_mask);
+	resctrl_kmode_global_online_cpu(cpu);
 	mutex_unlock(&rdtgroup_mutex);
 }
 
@@ -4569,6 +5303,8 @@ void resctrl_offline_cpu(unsigned int cpu)
 			break;
 		}
 	}
+
+	resctrl_kmode_global_offline_cpu(cpu);
 
 	if (!l3->mon_capable)
 		goto out_unlock;

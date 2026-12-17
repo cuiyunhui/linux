@@ -14,6 +14,14 @@
 DEFINE_PER_CPU(u32, cpu_srmcfg);
 DEFINE_PER_CPU(u32, cpu_srmcfg_default);
 
+/* Ssqosassoc support is wired up in the next PoC commit. */
+void resctrl_arch_configure_kmode_global(const struct cpumask *cpu_mask,
+					 u32 closid, bool assign_ctrl,
+					 u32 rmid, bool assign_mon,
+					 bool enable)
+{
+}
+
 static int __init qos_arch_late_init(void)
 {
 	int err;
