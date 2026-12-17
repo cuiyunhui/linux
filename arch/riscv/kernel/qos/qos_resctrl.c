@@ -328,13 +328,9 @@ void resctrl_arch_reset_all_ctrls(struct rdt_resource *r)
 static void cbqri_set_cbm(struct cbqri_controller *ctrl, u64 cbm)
 {
 	int reg_offset;
-	u64 reg;
 
 	reg_offset = CBQRI_CC_BLOCK_MASK_OFF;
-	reg = ioread64(ctrl->base + reg_offset);
-
-	reg = cbm;
-	iowrite64(reg, ctrl->base + reg_offset);
+	cbqri_writeq(ctrl, reg_offset, cbm);
 }
 
 /* Set the Rbwb (reserved bandwidth blocks) field in bc_bw_alloc */
@@ -344,11 +340,11 @@ static void cbqri_set_rbwb(struct cbqri_controller *ctrl, u64 rbwb)
 	u64 reg;
 
 	reg_offset = CBQRI_BC_BW_ALLOC_OFF;
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	reg &= ~CBQRI_CONTROL_REGISTERS_RBWB_MASK;
 	rbwb &= CBQRI_CONTROL_REGISTERS_RBWB_MASK;
 	reg |= rbwb;
-	iowrite64(reg, ctrl->base + reg_offset);
+	cbqri_writeq(ctrl, reg_offset, reg);
 }
 
 /* Get the Rbwb (reserved bandwidth blocks) field in bc_bw_alloc */
@@ -358,7 +354,7 @@ static u64 cbqri_get_rbwb(struct cbqri_controller *ctrl)
 	u64 reg;
 
 	reg_offset = CBQRI_BC_BW_ALLOC_OFF;
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	reg &= CBQRI_CONTROL_REGISTERS_RBWB_MASK;
 	return reg;
 }
@@ -386,7 +382,7 @@ static int cbqri_cc_alloc_op(struct cbqri_controller *ctrl, int operation, int r
 	int status;
 	u64 reg;
 
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	reg &= ~(CBQRI_CONTROL_REGISTERS_OP_MASK << CBQRI_CONTROL_REGISTERS_OP_SHIFT);
 	reg |= (operation & CBQRI_CONTROL_REGISTERS_OP_MASK) <<
 		CBQRI_CONTROL_REGISTERS_OP_SHIFT;
@@ -416,18 +412,19 @@ static int cbqri_cc_alloc_op(struct cbqri_controller *ctrl, int operation, int r
 		}
 	}
 
-	iowrite64(reg, ctrl->base + reg_offset);
+	cbqri_writeq(ctrl, reg_offset, reg);
 
 	if (cbqri_wait_busy_flag(ctrl, reg_offset) < 0) {
-		pr_err("%s(): BUSY timeout when executing the operation", __func__);
+		pr_err("%s(): BUSY timeout when executing the operation\n", __func__);
 		return -EIO;
 	}
 
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	status = (reg >> CBQRI_CONTROL_REGISTERS_STATUS_SHIFT) &
 		  CBQRI_CONTROL_REGISTERS_STATUS_MASK;
 	if (status != 1) {
-		pr_err("%s(): operation %d failed: status=%d", __func__, operation, status);
+		pr_err("%s(): operation %d failed: status=%d\n",
+		       __func__, operation, status);
 		return -EIO;
 	}
 
@@ -452,26 +449,28 @@ static int cbqri_apply_cache_config(struct cbqri_resctrl_dom *hw_dom, u32 closid
 		/* Capacity config limit operation */
 		err = cbqri_cc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_CONFIG_LIMIT, closid, type);
 		if (err < 0) {
-			pr_err("%s(): operation failed: err = %d", __func__, err);
+			pr_err("%s(): operation failed: err=%d\n", __func__, err);
 			return err;
 		}
 
 		/* Clear cc_block_mask before read limit to verify op works*/
 		cbqri_set_cbm(ctrl, 0);
 
-		/* Performa capacity read limit operation to verify blockmask */
+		/* Perform a capacity read limit operation to verify block mask */
 		err = cbqri_cc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_READ_LIMIT, closid, type);
 		if (err < 0) {
-			pr_err("%s(): operation failed: err = %d", __func__, err);
+			pr_err("%s(): operation failed: err=%d\n", __func__, err);
 			return err;
 		}
 
 		/* Read capacity blockmask to verify it matches the requested config */
 		reg_offset = CBQRI_CC_BLOCK_MASK_OFF;
-		reg = ioread64(ctrl->base + reg_offset);
+		reg = cbqri_readq(ctrl, reg_offset);
 		if (reg != cfg->cbm) {
-			pr_warn("%s(): failed to verify allocation (reg:%llx != cbm:%llx)",
-				__func__, reg, cfg->cbm);
+			pr_warn("%s(): failed to verify allocation (reg=0x%llx cbm=0x%llx)\n",
+				__func__,
+				(unsigned long long)reg,
+				(unsigned long long)cfg->cbm);
 			return -EIO;
 		}
 	}
@@ -480,31 +479,36 @@ static int cbqri_apply_cache_config(struct cbqri_resctrl_dom *hw_dom, u32 closid
 }
 
 /* Perform bandwidth allocation control operation on bandwidth controller */
-static int cbqri_bc_alloc_op(struct cbqri_controller *ctrl, int operation, int rcid)
+static int cbqri_bc_alloc_op(struct cbqri_controller *ctrl, int operation,
+			     int rcid, int at)
 {
 	int reg_offset = CBQRI_BC_ALLOC_CTL_OFF;
 	int status;
 	u64 reg;
 
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	reg &= ~(CBQRI_CONTROL_REGISTERS_OP_MASK << CBQRI_CONTROL_REGISTERS_OP_SHIFT);
 	reg |=  (operation & CBQRI_CONTROL_REGISTERS_OP_MASK) <<
 		 CBQRI_CONTROL_REGISTERS_OP_SHIFT;
 	reg &= ~(CBQRI_CONTROL_REGISTERS_RCID_MASK << CBQRI_CONTROL_REGISTERS_RCID_SHIFT);
 	reg |=  (rcid & CBQRI_CONTROL_REGISTERS_RCID_MASK) <<
 		 CBQRI_CONTROL_REGISTERS_RCID_SHIFT;
-	iowrite64(reg, ctrl->base + reg_offset);
+	reg &= ~((u64)CBQRI_CONTROL_REGISTERS_AT_MASK <<
+		 CBQRI_CONTROL_REGISTERS_AT_SHIFT);
+	reg |= (u64)(at & CBQRI_CONTROL_REGISTERS_AT_MASK) <<
+		CBQRI_CONTROL_REGISTERS_AT_SHIFT;
+	cbqri_writeq(ctrl, reg_offset, reg);
 
 	if (cbqri_wait_busy_flag(ctrl, reg_offset) < 0) {
-		pr_err("%s(): BUSY timeout when executing the operation", __func__);
+		pr_err("%s(): BUSY timeout when executing the operation\n", __func__);
 		return -EIO;
 	}
 
-	reg = ioread64(ctrl->base + reg_offset);
+	reg = cbqri_readq(ctrl, reg_offset);
 	status = (reg >> CBQRI_CONTROL_REGISTERS_STATUS_SHIFT) &
 		  CBQRI_CONTROL_REGISTERS_STATUS_MASK;
 	if (status != 1) {
-		pr_err("%s(): operation %d failed with status = %d",
+		pr_err("%s(): operation %d failed with status=%d\n",
 		       __func__, operation, status);
 		return -EIO;
 	}
@@ -519,38 +523,41 @@ static int cbqri_apply_bw_config(struct cbqri_resctrl_dom *hw_dom, u32 closid,
 	int ret = 0;
 	u64 reg;
 
-	if (cfg->rbwb != hw_dom->ctrl_val[closid]) {
-		/* Store the new rbwb in the ctrl_val array for this closid in this domain */
-		hw_dom->ctrl_val[closid] = cfg->rbwb;
+	if (cfg->rbwb == hw_dom->ctrl_val[closid])
+		return 0;
 
-		/* Set reserved bandwidth blocks */
-		cbqri_set_rbwb(ctrl, cfg->rbwb);
+	/* A failed operation or readback can leave hardware state uncertain. */
+	hw_dom->ctrl_val[closid] = U64_MAX;
+	/* Preserve the other fields in the selected allocation entry. */
+	ret = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
+				closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
+	if (ret < 0)
+		return ret;
 
-		/* Bandwidth config limit operation */
-		ret = cbqri_bc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_CONFIG_LIMIT, closid);
-		if (ret < 0) {
-			pr_err("%s(): operation failed: ret = %d", __func__, ret);
-			return ret;
-		}
-
-		/* Clear rbwb before read limit to verify op works*/
-		cbqri_set_rbwb(ctrl, 0);
-
-		/* Bandwidth allocation read limit operation to verify */
-		ret = cbqri_bc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_READ_LIMIT, closid);
-		if (ret < 0) {
-			pr_err("%s(): operation failed: ret = %d", __func__, ret);
-			return ret;
-		}
-
-		/* Read bandwidth allocation to verify it matches the requested config */
-		reg = cbqri_get_rbwb(ctrl);
-		if (reg != cfg->rbwb) {
-			pr_warn("%s(): failed to verify allocation (reg:%llx != rbwb:%llu)",
-				__func__, reg, cfg->rbwb);
-			return -EIO;
-		}
+	cbqri_set_rbwb(ctrl, cfg->rbwb);
+	ret = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_CONFIG_LIMIT,
+				closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
+	if (ret < 0) {
+		pr_err("%s(): operation failed: ret=%d\n", __func__, ret);
+		return ret;
 	}
+
+	cbqri_set_rbwb(ctrl, 0);
+	ret = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
+				closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
+	if (ret < 0) {
+		pr_err("%s(): operation failed: ret=%d\n", __func__, ret);
+		return ret;
+	}
+
+	reg = cbqri_get_rbwb(ctrl);
+	if (reg != cfg->rbwb) {
+		pr_warn("%s(): failed to verify allocation (reg=0x%llx rbwb=%llu)\n",
+			__func__, (unsigned long long)reg,
+			(unsigned long long)cfg->rbwb);
+		return -EIO;
+	}
+	hw_dom->ctrl_val[closid] = cfg->rbwb;
 
 	return ret;
 }
@@ -576,7 +583,9 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 		err = cbqri_apply_cache_config(dom, closid, t, &cfg);
 		break;
 	case RDT_RESOURCE_MBA:
-		/* covert from percentage to bandwidth blocks */
+		/* convert from percentage to bandwidth blocks */
+		if (!ctrl->bc.nbwblks)
+			return -EINVAL;
 		cfg.rbwb = cfg_val * ctrl->bc.nbwblks / 100;
 		err = cbqri_apply_bw_config(dom, closid, t, &cfg);
 		break;
@@ -615,11 +624,9 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 {
 	struct cbqri_resctrl_dom *hw_dom;
 	struct cbqri_controller *ctrl;
-	int reg_offset;
-	u32 percent;
-	u32 rbwb;
+	int reg_offset, err;
+	u32 percent, rbwb;
 	u64 reg;
-	int err;
 
 	hw_dom = container_of(d, struct cbqri_resctrl_dom, resctrl_ctrl_dom);
 
@@ -635,25 +642,26 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 		cbqri_set_cbm(ctrl, 0);
 
 		/* Capacity read limit operation for RCID (closid) */
-		err = cbqri_cc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_READ_LIMIT, type, closid);
+		err = cbqri_cc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_READ_LIMIT, closid, type);
 		if (err < 0) {
-			pr_err("%s(): operation failed: err = %d", __func__, err);
+			pr_err("%s(): operation failed: err=%d\n", __func__, err);
 			return resctrl_get_default_ctrl(r);
 		}
 
 		/* Read capacity block mask for RCID (closid) */
 		reg_offset = CBQRI_CC_BLOCK_MASK_OFF;
-		reg = ioread64(ctrl->base + reg_offset);
+		reg = cbqri_readq(ctrl, reg_offset);
 
 		/* Update the config value for the closid in this domain */
 		hw_dom->ctrl_val[closid] = reg;
 		return hw_dom->ctrl_val[closid];
 
 	case RDT_RESOURCE_MBA:
-		/* Capacity read limit operation for RCID (closid) */
-		err = cbqri_bc_alloc_op(ctrl, CBQRI_CC_ALLOC_CTL_OP_READ_LIMIT, closid);
+		/* Bandwidth read limit operation for RCID (closid) */
+		err = cbqri_bc_alloc_op(ctrl, CBQRI_BC_ALLOC_CTL_OP_READ_LIMIT,
+					closid, CBQRI_CONTROL_REGISTERS_AT_DATA);
 		if (err < 0) {
-			pr_err("%s(): operation failed: err = %d", __func__, err);
+			pr_err("%s(): operation failed: err=%d\n", __func__, err);
 			return resctrl_get_default_ctrl(r);
 		}
 
@@ -662,6 +670,8 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_ctrl_domain *d,
 		/* Convert from bandwidth blocks to percent */
 		rbwb = hw_dom->ctrl_val[closid];
 		rbwb *= 100;
+		if (!ctrl->bc.nbwblks)
+			return resctrl_get_default_ctrl(r);
 		percent = rbwb / ctrl->bc.nbwblks;
 		if (rbwb % ctrl->bc.nbwblks)
 			percent++;
@@ -1071,18 +1081,22 @@ static int qos_init_domain_ctrlval(struct rdt_resource *r, struct rdt_ctrl_domai
 	def_ctrl = resctrl_get_default_ctrl(r);
 	if (!r->alloc_capable) {
 		for (i = 0; i < hw_res->max_rcid; i++)
-			hw_dom->ctrl_val[i] = def_ctrl;
-		return 0;
+			return 0;
 	}
 
 	for (i = 0; i < hw_res->max_rcid; i++) {
+		/* Do not reserve bandwidth for identifiers without a group. */
+		if (r->schema_fmt == RESCTRL_SCHEMA_RANGE && i) {
+			hw_dom->ctrl_val[i] = U64_MAX;
+			continue;
+		}
+		hw_dom->ctrl_val[i] = U64_MAX;
 		err = resctrl_arch_update_one(r, d, i, 0, def_ctrl);
 		if (err) {
 			kfree(hw_dom->ctrl_val);
 			hw_dom->ctrl_val = NULL;
 			return err;
 		}
-		hw_dom->ctrl_val[i] = def_ctrl;
 	}
 	return 0;
 }
