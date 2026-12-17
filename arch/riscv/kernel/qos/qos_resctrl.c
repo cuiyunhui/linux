@@ -14,6 +14,7 @@
 #include <linux/types.h>
 #include <asm/csr.h>
 #include <asm/qos.h>
+#include <asm/qos_assoc.h>
 #include "internal.h"
 /* For schemata alignment of resource labels */
 extern int max_name_width;
@@ -24,6 +25,7 @@ static struct cbqri_resctrl_res cbqri_resctrl_resources[RDT_NUM_RESOURCES];
 
 static bool exposed_alloc_capable;
 static bool exposed_mon_capable;
+static bool qos_kmode_global_supported;
 /* CDP (code data prioritization) on x86 is AT (access type) on RISC-V */
 static bool exposed_cdp_l2_capable;
 static bool exposed_cdp_l3_capable;
@@ -2104,6 +2106,13 @@ int qos_resctrl_setup(void)
 		exposed_alloc_capable, exposed_mon_capable,
 		exposed_cdp_l2_capable, exposed_cdp_l3_capable);
 
+	if (IS_ENABLED(CONFIG_RISCV_ISA_SSQOSASSOC) &&
+	    riscv_qos_assoc_supported() &&
+	    (exposed_alloc_capable || exposed_mon_capable)) {
+		qos_kmode_global_supported = true;
+		resctrl_set_kmode_support(RESCTRL_GLOBAL_ENABLE_PER_CPU);
+	}
+
 	err = resctrl_init();
 	if (err)
 		goto err_free_controllers_list;
@@ -2124,6 +2133,9 @@ err_unmap_controllers:
 
 int qos_resctrl_online_cpu(unsigned int cpu)
 {
+	if (qos_kmode_global_supported &&
+	    !riscv_qos_assoc_available(cpu))
+		return -EOPNOTSUPP;
 	resctrl_online_cpu(cpu);
 	return 0;
 }
@@ -2131,5 +2143,6 @@ int qos_resctrl_online_cpu(unsigned int cpu)
 int qos_resctrl_offline_cpu(unsigned int cpu)
 {
 	resctrl_offline_cpu(cpu);
+	riscv_qos_cpu_release();
 	return 0;
 }

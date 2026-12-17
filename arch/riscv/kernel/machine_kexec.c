@@ -17,6 +17,7 @@
 #include <linux/reboot.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <asm/qos_assoc.h>
 
 /*
  * machine_kexec_prepare - Initialize kexec
@@ -178,6 +179,7 @@ machine_kexec(struct kimage *image)
 	local_flush_icache_all();
 
 	/* Jump to the relocation code */
+	riscv_qos_cpu_release();
 	pr_notice("Bye...\n");
 	kexec_method(first_ind_entry, jump_addr, fdt_addr,
 		     this_hart_id, kernel_map.va_pa_offset);

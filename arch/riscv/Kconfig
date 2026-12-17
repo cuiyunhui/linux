@@ -611,6 +611,17 @@ config RISCV_ISA_SSQOSID
 	  cache partitioning scheme and use the MCID to track how much
 	  cache a process, or a group of processes, is using.
 
+config RISCV_ISA_SSQOSASSOC
+	bool "Experimental supervisor QoS association support"
+	depends on MMU && RISCV_ISA_SSQOSID
+	default y
+	help
+	  Register the generic resctrl kernel mode when the experimental
+	  Ssqosassoc extension and firmware access are available. The extension
+	  selects a separate RCID and/or MCID during host S-mode execution.
+	  CPU state is cleared during startup and handover even when this
+	  option is disabled. Its CSR address is provisional.
+
 config RISCV_ISA_SVPBMT
 	bool "Svpbmt extension support for supervisor mode page-based memory types"
 	depends on 64BIT && MMU
