@@ -47,7 +47,6 @@
 #define CBQRI_CONTROL_REGISTERS_RCID_MASK    0xFFF
 #define CBQRI_CONTROL_REGISTERS_RBWB_SHIFT   0
 #define CBQRI_CONTROL_REGISTERS_RBWB_MASK    0xFFFF
-
 #define CBQRI_CC_MON_CTL_OP_CONFIG_EVENT 1
 #define CBQRI_CC_MON_CTL_OP_READ_COUNTER 2
 #define CBQRI_CC_MON_CTL_STATUS_SUCCESS  1
@@ -132,17 +131,13 @@ struct cbqri_controller {
 
 struct cbqri_resctrl_res {
 	struct rdt_resource     resctrl_res;
-	struct cbqri_controller controller;
 	u32 max_rcid;
 	u32 max_mcid;
 };
 
 struct cbqri_resctrl_dom {
-	struct rdt_domain_hdr       resctrl_dom_hdr;
 	struct rdt_ctrl_domain  resctrl_ctrl_dom;
-	struct rdt_l3_mon_domain   resctrl_mon_dom;
-	u64 cbm;
-	u64 rbwb;
+	struct rdt_l3_mon_domain resctrl_mon_dom;
 	u64 *ctrl_val;
 	struct cbqri_controller *hw_ctrl;
 };
