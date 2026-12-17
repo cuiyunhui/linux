@@ -28,6 +28,10 @@ static u32 max_rmid;
 
 LIST_HEAD(cbqri_controllers);
 
+void resctrl_arch_pre_mount(void)
+{
+}
+
 static int cbqri_wait_busy_flag(struct cbqri_controller *ctrl, int reg_offset);
 
 bool resctrl_arch_alloc_capable(void)
@@ -136,14 +140,14 @@ void resctrl_arch_reset_resources(void)
 	/* not implemented for the RISC-V resctrl implementation */
 }
 
-void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_mon_domain *d,
+void resctrl_arch_config_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 			      enum resctrl_event_id evtid, u32 rmid, u32 closid,
 			      u32 cntr_id, bool assign)
 {
 	/* not implemented for the RISC-V resctrl implementation */
 }
 
-int resctrl_arch_cntr_read(struct rdt_resource *r, struct rdt_mon_domain *d,
+int resctrl_arch_cntr_read(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 			   u32 unused, u32 rmid, int cntr_id,
 			   enum resctrl_event_id eventid, u64 *val)
 {
@@ -163,7 +167,7 @@ int resctrl_arch_mbm_cntr_assign_set(struct rdt_resource *r, bool enable)
 	return 0;
 }
 
-void resctrl_arch_reset_cntr(struct rdt_resource *r, struct rdt_mon_domain *d,
+void resctrl_arch_reset_cntr(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 			     u32 unused, u32 rmid, int cntr_id,
 			     enum resctrl_event_id eventid)
 {
@@ -267,23 +271,16 @@ bool resctrl_arch_match_rmid(struct task_struct *tsk, u32 closid, u32 rmid)
 	return tsk_rmid == rmid;
 }
 
-int resctrl_arch_rmid_read(struct rdt_resource *r, struct rdt_mon_domain *d,
+int resctrl_arch_rmid_read(struct rdt_resource *r, struct rdt_domain_hdr *hdr,
 			   u32 closid, u32 rmid, enum resctrl_event_id eventid,
-			   u64 *val, void *arch_mon_ctx)
+			   void *arch_priv, u64 *val, void *arch_mon_ctx)
 {
-	/*
-	 * The current Qemu implementation of CBQRI capacity and bandwidth
-	 * controllers do not emulate the utilization of resources over
-	 * time. Therefore, Qemu currently sets the invalid bit in
-	 * cc_mon_ctr_val and bc_mon_ctr_val, and there is no meaningful
-	 * value other than 0 to return for reading an RMID (e.g. MCID in
-	 * CBQRI terminology)
-	 */
-
+	/* Preserve the prototype's zero-valued monitoring result. */
+	*val = 0;
 	return 0;
 }
 
-void resctrl_arch_reset_rmid(struct rdt_resource *r, struct rdt_mon_domain *d,
+void resctrl_arch_reset_rmid(struct rdt_resource *r, struct rdt_l3_mon_domain *d,
 			     u32 closid, u32 rmid, enum resctrl_event_id eventid)
 {
 	/* not implemented for the RISC-V resctrl interface */
@@ -299,7 +296,7 @@ void resctrl_arch_mon_event_config_write(void *info)
 	/* not implemented for the RISC-V resctrl interface */
 }
 
-void resctrl_arch_reset_rmid_all(struct rdt_resource *r, struct rdt_mon_domain *d)
+void resctrl_arch_reset_rmid_all(struct rdt_resource *r, struct rdt_l3_mon_domain *d)
 {
 	/* not implemented for the RISC-V resctrl implementation */
 }

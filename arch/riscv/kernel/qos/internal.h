@@ -140,7 +140,7 @@ struct cbqri_resctrl_res {
 struct cbqri_resctrl_dom {
 	struct rdt_domain_hdr       resctrl_dom_hdr;
 	struct rdt_ctrl_domain  resctrl_ctrl_dom;
-	struct rdt_mon_domain   resctrl_mon_dom;
+	struct rdt_l3_mon_domain   resctrl_mon_dom;
 	u64 cbm;
 	u64 rbwb;
 	u64 *ctrl_val;
