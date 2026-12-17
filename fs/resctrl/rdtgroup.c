@@ -146,6 +146,7 @@ static bool resctrl_is_mbm_enabled(void)
  *   limited as the number of resources grows.
  */
 static unsigned long *closid_free_map;
+static unsigned long *closid_pending_map;
 
 static int closid_free_map_len;
 
@@ -170,6 +171,12 @@ static int closid_init(void)
 	closid_free_map = bitmap_alloc(rdt_min_closid, GFP_KERNEL);
 	if (!closid_free_map)
 		return -ENOMEM;
+	closid_pending_map = bitmap_zalloc(rdt_min_closid, GFP_KERNEL);
+	if (!closid_pending_map) {
+		bitmap_free(closid_free_map);
+		closid_free_map = NULL;
+		return -ENOMEM;
+	}
 	bitmap_fill(closid_free_map, rdt_min_closid);
 
 	/* RESCTRL_RESERVED_CLOSID is always reserved for the default group */
@@ -182,7 +189,10 @@ static int closid_init(void)
 static void closid_exit(void)
 {
 	bitmap_free(closid_free_map);
+	bitmap_free(closid_pending_map);
 	closid_free_map = NULL;
+	closid_pending_map = NULL;
+	closid_free_map_len = 0;
 }
 
 static int closid_alloc(void)
@@ -191,6 +201,14 @@ static int closid_alloc(void)
 	u32 closid;
 
 	lockdep_assert_held(&rdtgroup_mutex);
+
+	/* A failed group setup may leave an ID without a visible owner. */
+	for_each_set_bit(closid, closid_pending_map, closid_free_map_len) {
+		if (resctrl_arch_release_ctrl(closid))
+			continue;
+		__clear_bit(closid, closid_pending_map);
+		__set_bit(closid, closid_free_map);
+	}
 
 	if (IS_ENABLED(CONFIG_RESCTRL_RMID_DEPENDS_ON_CLOSID) &&
 	    resctrl_is_mon_event_enabled(QOS_L3_OCCUP_EVENT_ID)) {
@@ -212,6 +230,7 @@ void closid_free(int closid)
 {
 	lockdep_assert_held(&rdtgroup_mutex);
 
+	__clear_bit(closid, closid_pending_map);
 	__set_bit(closid, closid_free_map);
 }
 
@@ -2831,6 +2850,11 @@ static int rdt_get_tree(struct fs_context *fc)
 		goto out;
 	}
 
+	/* Clear allocation state left behind by a failed teardown. */
+	ret = resctrl_arch_prepare_ctrls();
+	if (ret)
+		goto out;
+
 	ret = setup_rmid_lru_list();
 	if (ret)
 		goto out;
@@ -3909,7 +3933,7 @@ static int rdtgroup_mkdir_ctrl_mon(struct kernfs_node *parent_kn,
 	struct rdtgroup *rdtgrp;
 	struct kernfs_node *kn;
 	u32 closid;
-	int ret;
+	int ret, release_ret = 0;
 
 	ret = mkdir_rdt_prepare(parent_kn, name, mode, RDTCTRL_GROUP, &rdtgrp);
 	if (ret)
@@ -3930,11 +3954,13 @@ static int rdtgroup_mkdir_ctrl_mon(struct kernfs_node *parent_kn,
 	if (ret)
 		goto out_closid_free;
 
-	kernfs_activate(rdtgrp->kn);
+	ret = resctrl_arch_init_ctrl(closid);
+	if (ret)
+		goto out_release_ctrl;
 
 	ret = rdtgroup_init_alloc(rdtgrp);
 	if (ret < 0)
-		goto out_rmid_free;
+		goto out_release_ctrl;
 
 	list_add(&rdtgrp->rdtgroup_list, &rdt_all_groups);
 
@@ -3952,14 +3978,23 @@ static int rdtgroup_mkdir_ctrl_mon(struct kernfs_node *parent_kn,
 			rdtgrp->mba_mbps_event = mba_mbps_default_event;
 	}
 
+	/* Expose task and CPU assignment only after setup is complete. */
+	kernfs_activate(rdtgrp->kn);
 	goto out_unlock;
 
 out_del_list:
 	list_del(&rdtgrp->rdtgroup_list);
-out_rmid_free:
+out_release_ctrl:
+	release_ret = resctrl_arch_release_ctrl(closid);
+	if (release_ret) {
+		__set_bit(closid, closid_pending_map);
+		rdt_last_cmd_printf("Control ID %u cleanup pending: %d\n",
+				    closid, release_ret);
+	}
 	mkdir_rdt_prepare_rmid_free(rdtgrp);
 out_closid_free:
-	closid_free(closid);
+	if (!release_ret)
+		closid_free(closid);
 out_common_fail:
 	mkdir_rdt_prepare_clean(rdtgrp);
 out_unlock:
@@ -4043,7 +4078,7 @@ static int rdtgroup_ctrl_remove(struct rdtgroup *rdtgrp)
 static int rdtgroup_rmdir_ctrl(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 {
 	u32 closid, rmid;
-	int cpu;
+	int cpu, ret;
 
 	/* Give any tasks back to the default group */
 	rdt_move_group_tasks(rdtgrp, &rdtgroup_default, tmpmask);
@@ -4064,6 +4099,14 @@ static int rdtgroup_rmdir_ctrl(struct rdtgroup *rdtgrp, cpumask_var_t tmpmask)
 	 */
 	cpumask_or(tmpmask, tmpmask, &rdtgrp->cpu_mask);
 	update_closid_rmid(tmpmask, NULL);
+
+	ret = resctrl_arch_release_ctrl(rdtgrp->closid);
+	cpumask_clear(&rdtgrp->cpu_mask);
+	if (ret) {
+		rdt_last_cmd_printf("Failed to release control ID %u: %d\n",
+				    rdtgrp->closid, ret);
+		return ret;
+	}
 
 	rdtgroup_unassign_cntrs(rdtgrp);
 
